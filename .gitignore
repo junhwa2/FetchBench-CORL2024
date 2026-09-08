@@ -11,11 +11,7 @@ InfiniGym/logs
 InfiniGym/videos
 
 # HJ added
-asset_release
-asset_release_v1
-asset_release_v1.1
-asset_release_v1.2
-asset_release_v1.3
+asset_release*
 InfiniGym/isaacgymenvs/config/scene/benchmark_eval_v1.1/
 InfiniGym/isaacgymenvs/config/scene/benchmark_eval_v1.2/
 InfiniGym/isaacgymenvs/config/scene/benchmark_train_v1.1/
@@ -33,6 +29,7 @@ logs/
 scripts
 plot_pr_curve.py
 *.sh
+!InfiniGym/gen_v1.4.sh
 
 .vscode/
 .claude/

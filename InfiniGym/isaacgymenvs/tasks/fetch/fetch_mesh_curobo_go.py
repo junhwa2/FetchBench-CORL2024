@@ -58,6 +58,20 @@ PC_BOUND_TYPE = {
     'panda_w_gripper_sphere': {'center': (0.0, 0.0, 0.333), 'radius': 0.855+0.205, 'z_min': -0.36},
 }
 
+# Fixed sampling specs for the robot / gripper PLYs saved by make_obs_data.
+ROBOT_PLY_SAMPLE = {
+    'points': 100000,
+    'links': ["panda_link4", "panda_link5", "panda_link6", "panda_link7",
+              "panda_hand", "panda_leftfinger", "panda_rightfinger"],
+}
+GRIPPER_PLY_SAMPLE = {
+    'points': 30000,
+    'links': ["panda_hand", "panda_leftfinger", "panda_rightfinger"],
+}
+
+# Env-local offset of the empty "stage" used by compute_visibility's solo captures.
+VISIBILITY_STAGE_OFFSET = [0.0, -80.0, 60.0]
+
 class IsaacGymId:
     ROBOT = 1
     TABLE = 2
@@ -144,6 +158,10 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
         self.pykin_robot.setup_link_name(base_name='panda_link0', eef_name='panda_link7')
         self.pykin_robot_collision = CollisionManager(is_robot=True)
         self.pykin_robot_collision.setup_robot_collision(self.pykin_robot, geom="collision")
+        # All registered robot collision links, in fixed (insertion) order.
+        # Used as the column order of the h5 `link_collision` dataset.
+        self.collision_link_names = list(self.pykin_robot_collision._objs)
+        self.collision_link_index = {n: k for k, n in enumerate(self.collision_link_names)}
         
         # Obstruction Dataset Generation Config
         self.max_grasp_pose = self.cfg["obs_data_gen"]["max_grasp_pose"]
@@ -170,10 +188,18 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
         self.pc_new_id_method = self.cfg["obs_data_gen"]["pc_new_id_method"]
         self.pc_bound_option = self.cfg["obs_data_gen"]["pc_bound_option"]
         self.pc_voxel_size = self.cfg["obs_data_gen"]["pc_voxel_size"]
-        self.mesh_points = self.cfg["obs_data_gen"]["mesh_points"]
-        self.mesh_links = self.cfg["obs_data_gen"]["mesh_links"]    
+        self.mesh_points = ROBOT_PLY_SAMPLE['points']
+        self.mesh_links = ROBOT_PLY_SAMPLE['links']
         self.debug_viz = self.cfg['obs_data_gen']['debug_viz']
-        
+
+        # Gripper-only PLY saving (fixed GRIPPER_PLY_SAMPLE spec)
+        self.save_gripper = self.cfg["obs_data_gen"].get("save_gripper", False)
+
+        # Per-object visibility (occlusion ratio) via remote-stage solo captures
+        self.save_visibility = self.cfg["obs_data_gen"].get("save_visibility", False)
+        self.visibility_stage_offset = VISIBILITY_STAGE_OFFSET
+        self.task_visibility = None # [env_idx][old_id (Pykin)] -> visibility ratio (updated for each task)
+
         self.max_num_task_cand_obj = self.cfg["obs_data_gen"]["max_num_task_cand_obj"]  # (updated for each task) 
         self.new_id_map = None # [old_id (Pykin) -> new_id] (updated for each task)            
         self.ts = None # task snapshot (updated for each task)
@@ -193,6 +219,11 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
         grn_dir = obs_dir + '/grn'
         if not os.path.exists(grn_dir):
             os.makedirs(grn_dir)
+
+        if self.save_visibility:
+            vis_dir = obs_dir + '/visibility'
+            if not os.path.exists(vis_dir):
+                os.makedirs(vis_dir)
                 
         assert self.arm_control_type == 'joint'
 
@@ -520,7 +551,7 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
 
         if seed is not None:
             np.random.seed(seed)
-        xyz, _ = trimesh.sample.surface(merged_mesh, points)
+        xyz, _ = trimesh.sample.sample_surface(merged_mesh, points)
         xyz = np.asarray(xyz, dtype=np.float32)
 
         robot_seg_id = 1 # IsaacGym index convention
@@ -1063,6 +1094,7 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
         # collision check for each IK solution in each environment
         collision_check_time = []
         obs_qpos, obs_eef, obs_collision, obs_target, obs_grasp = [], [], [], [], []
+        obs_link_collision = []
         for i in range(self.num_envs):
             new_scene_id = self.new_scene_id[i]
             success_mask = ik_result["grasp_success"][i].detach().cpu().numpy()
@@ -1072,6 +1104,7 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
                                     ik_result["grasp_poses"][i].quaternion],
                                     dim=-1).detach().cpu().numpy() # in wxyz format
             qpose_per_env, eef_per_env, collision_per_env, target_per_env, grasp_per_env = [], [], [], [], []
+            link_col_per_env = []
             for j in range(len(success_mask)):
                 if not success_mask[j]:
                     continue                
@@ -1102,6 +1135,18 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
                 # N = self.max_num_task_cand_obj + 1 # for scene
                 collision_mask = np.zeros(new_scene_id + 1, dtype=np.bool8)
                 collision_mask[list(total_collision)] = True
+
+                # Full per-link collision mask over ALL registered collision links
+                # (no mesh_links filter — link0~3 contacts are recorded here even
+                # though they do not contribute to `collision_mask` above).
+                link_mask = np.zeros(len(self.collision_link_names), dtype=np.bool8)
+                if result:
+                    for co1, co2 in name:
+                        link_mask[self.collision_link_index[co1]] = True
+                # collision_mask is a mesh_links-filtered projection, so any object
+                # collision implies at least one colliding link.
+                assert link_mask.any() or not collision_mask.any()
+                link_col_per_env.append(link_mask)
                 # debug
                 # print(">>>>>> in_collision_other:", result, total_collision)
                 # if total_collision:            
@@ -1111,11 +1156,12 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
                 collision_per_env.append(collision_mask)
                 target_per_env.append(goal_obj)
                 grasp_per_env.append(goal_grasp)
-            qpose_per_env = np.asarray(qpose_per_env) 
+            qpose_per_env = np.asarray(qpose_per_env)
             eef_per_env = np.asarray(eef_per_env)
             collision_per_env = np.asarray(collision_per_env)
             target_per_env = np.asarray(target_per_env)
             grasp_per_env = np.asarray(grasp_per_env)
+            link_col_per_env = np.asarray(link_col_per_env)
 
             # filter out results
             col_obs_dict = defaultdict(list)
@@ -1185,12 +1231,14 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
             obs_collision.append(collision_per_env[total_filtered_ids])
             obs_target.append(target_per_env[total_filtered_ids])
             obs_grasp.append(grasp_per_env[total_filtered_ids])
+            obs_link_collision.append(link_col_per_env[total_filtered_ids])
         
         obs_qpos = np.asarray(obs_qpos, dtype=np.float32)
-        obs_eef = np.asarray(obs_eef, dtype=np.float32) 
+        obs_eef = np.asarray(obs_eef, dtype=np.float32)
         obs_collision = np.asarray(obs_collision, dtype=np.bool8)
         obs_target = np.asarray(obs_target, dtype=np.int32)
         obs_grasp = np.asarray(obs_grasp, dtype=np.float32)
+        obs_link_collision = np.asarray(obs_link_collision, dtype=np.bool8)
         print(f"Average collision check time: {np.mean(collision_check_time):.4f} seconds over {len(collision_check_time)} checks")
 
         # DIAG: pairwise grasp pose distances in final filtered dataset (per env)
@@ -1222,6 +1270,7 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
             'obs_collision': obs_collision,
             'obs_target': obs_target,
             'obs_grasp': obs_grasp,
+            'obs_link_collision': obs_link_collision,
             'obs_id_map': obs_id_map,
         }
         
@@ -1307,6 +1356,145 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
                     print(f"[DEBUG] Environment {i}, ID {new_id}: {len(seg_pc_cams[new_id][i]['xyz'])} points, rgb: {set(tuple(rgb) for rgb in seg_pc_cams[new_id][i]['rgb'])}")
                     self.pointcloud_vis_debug(seg_pc_cams[new_id])
                
+    def compute_visibility(self):
+        """
+        Per-object / scene visibility (occlusion ratio) w.r.t. the first data camera.
+
+        Objects:
+            visibility[j] = (seg pixels of obj j in the full scene)
+                          / (seg pixels of obj j captured alone on a remote empty stage)
+        The solo capture teleports the object and camera-0 by the same env-local
+        offset into empty space, so the camera-object relative pose (and thus
+        the projection) is identical to the scene capture.
+
+        Scene (static actor, cannot be teleported -> inverse trick):
+            visibility[scene] = (seg pixels of the scene actor in the full scene)
+                              / (seg pixels of the scene actor with all movable objects parked)
+        The scene actor (seg id 3) renders all scene-asset parts (shelf, baskets,
+        ...) as one segment, matching the collision array's last-column scene
+        aggregate. Robot/table occlusion appears in both terms and cancels.
+
+        All captures use the same camera-0 segmentation path; render-only (no
+        physics step), so restoring the root state afterwards is exact.
+        """
+        t = self.get_task_idx()
+        stage_offset_np = np.asarray(self.visibility_stage_offset, dtype=np.float64)
+        stage_offset = torch.tensor(self.visibility_stage_offset,
+                                    device=self._root_state.device,
+                                    dtype=self._root_state.dtype)
+
+        # Numerator: current scene as-is (camera 0 segmentation)
+        _, scene_seg_buf = self.get_camera_image(rgb=False, seg=True)
+
+        saved_root = self._root_state.clone()
+        visibility = []
+        for i in range(self.num_envs):
+            candidates = sorted(self.task_cand_obj_index[i][t])  # old_id (Pykin)
+            scene_seg = scene_seg_buf[i][0]
+            plt.imsave(f"{self.obs_dir}/visibility/seg_t{t}_env{i}_full.png",
+                       scene_seg[..., 0], vmin=0, vmax=IsaacGymId.OBJECT_START + self.num_objs)
+            plt.imsave(f"{self.obs_dir}/visibility/seg_t{t}_env{i}_scene_visible.png",
+                       (scene_seg[..., 0] == IsaacGymId.SCENE).astype(np.uint8) * 255,
+                       cmap='gray', vmin=0, vmax=255)
+
+            env_vis = {}
+            counts = {}
+            for j in candidates:
+                numer = int((scene_seg == j + IsaacGymId.OBJECT_START).sum())
+                # Per-object visible mask: numerator pixels, directly comparable to the alone PNG
+                plt.imsave(f"{self.obs_dir}/visibility/seg_t{t}_env{i}_obj{j}_visible.png",
+                           (scene_seg[..., 0] == j + IsaacGymId.OBJECT_START).astype(np.uint8) * 255,
+                           cmap='gray', vmin=0, vmax=255)
+
+                # 1) teleport object j to the empty stage (velocity zeroed)
+                self._root_state[i, 3 + j, :3] += stage_offset
+                self._root_state[i, 3 + j, 7:13] = 0.
+                obj_idx = self._global_indices[i, 3 + j].flatten()
+                self.gym.set_actor_root_state_tensor_indexed(
+                    self.sim, gymtorch.unwrap_tensor(self._root_state),
+                    gymtorch.unwrap_tensor(obj_idx), len(obj_idx))
+
+                # 2) move camera 0 by the same offset (identical relative pose)
+                cam_pose = np.asarray(self.task_camera_init_state[i][t][0], dtype=np.float64)
+                eye = cam_pose[:3] + stage_offset_np
+                target = cam_pose[3:6] + stage_offset_np
+                self.gym.set_camera_location(self.cameras[i][0], self.envs[i],
+                                             gymapi.Vec3(*eye), gymapi.Vec3(*target))
+
+                # 3) solo capture with the same path as the numerator -> denominator
+                _, solo_seg_buf = self.get_camera_image(rgb=False, seg=True)
+                solo_seg = solo_seg_buf[i][0]
+                denom = int((solo_seg == j + IsaacGymId.OBJECT_START).sum())
+                env_vis[j] = min(numer / denom, 1.0) if denom > 0 else 0.0
+                counts[j] = (numer, denom)
+                # Contamination guard: the solo frame should only contain background (0)
+                # and the object itself. Other ids are far away (cannot occlude) but are
+                # reported for sanity checking.
+                extra = set(np.unique(solo_seg).tolist()) - {0, j + IsaacGymId.OBJECT_START}
+                if extra:
+                    extra_counts = {int(e): int((solo_seg == e).sum()) for e in sorted(extra)}
+                    print(f"[visibility][warn][env {i}] solo capture of obj_{j} "
+                          f"contains other seg ids (id: pixels) {extra_counts}")
+                plt.imsave(f"{self.obs_dir}/visibility/seg_t{t}_env{i}_obj{j}_alone.png",
+                           (solo_seg[..., 0] == j + IsaacGymId.OBJECT_START).astype(np.uint8) * 255,
+                           cmap='gray', vmin=0, vmax=255)
+
+                # 4) restore object j (render-only, so this is exact)
+                self._root_state[i, 3 + j, :] = saved_root[i, 3 + j, :]
+                self.gym.set_actor_root_state_tensor_indexed(
+                    self.sim, gymtorch.unwrap_tensor(self._root_state),
+                    gymtorch.unwrap_tensor(obj_idx), len(obj_idx))
+
+            # Scene visibility: park ALL movable objects far below and re-capture from
+            # the original camera pose. Fixed-base actors ignore root-state writes, so
+            # writing every object slot is safe (reset() does the same).
+            numer_scene = int((scene_seg == IsaacGymId.SCENE).sum())
+            self._root_state[i, 3:, 2] -= 20.0
+            self._root_state[i, 3:, 7:13] = 0.
+            all_obj_idx = self._global_indices[i, 3:].flatten().contiguous()
+            self.gym.set_actor_root_state_tensor_indexed(
+                self.sim, gymtorch.unwrap_tensor(self._root_state),
+                gymtorch.unwrap_tensor(all_obj_idx), len(all_obj_idx))
+            self.reset_cam()  # camera 0 back to its task pose
+            _, solo_seg_buf = self.get_camera_image(rgb=False, seg=True)
+            solo_seg = solo_seg_buf[i][0]
+            denom_scene = int((solo_seg == IsaacGymId.SCENE).sum())
+            env_vis['scene'] = min(numer_scene / denom_scene, 1.0) if denom_scene > 0 else 0.0
+            counts['scene'] = (numer_scene, denom_scene)
+            # Guard: only robot/table/scene/background may remain; object-range ids
+            # mean a movable object failed to park (or a fixed combo object exists).
+            leftover = set(np.unique(solo_seg).tolist()) - \
+                       {0, IsaacGymId.ROBOT, IsaacGymId.TABLE, IsaacGymId.SCENE}
+            if leftover:
+                leftover_counts = {int(e): int((solo_seg == e).sum()) for e in sorted(leftover)}
+                print(f"[visibility][warn][env {i}] scene solo capture still contains "
+                      f"object seg ids (id: pixels) {leftover_counts}")
+            plt.imsave(f"{self.obs_dir}/visibility/seg_t{t}_env{i}_scene_alone.png",
+                       (solo_seg[..., 0] == IsaacGymId.SCENE).astype(np.uint8) * 255,
+                       cmap='gray', vmin=0, vmax=255)
+            # restore this env's objects before moving on
+            self._root_state[i] = saved_root[i]
+            self.gym.set_actor_root_state_tensor_indexed(
+                self.sim, gymtorch.unwrap_tensor(self._root_state),
+                gymtorch.unwrap_tensor(all_obj_idx), len(all_obj_idx))
+
+            visibility.append(env_vis)
+            print(f"[visibility][env {i}] " + " ".join(
+                f"obj_{j}={env_vis[j]:.3f} ({counts[j][0]}/{counts[j][1]})" for j in candidates)
+                + f" scene={env_vis['scene']:.3f} ({counts['scene'][0]}/{counts['scene'][1]})")
+
+        # Full restore: root states + camera poses
+        self._root_state.copy_(saved_root)
+        all_idx = self._global_indices.flatten()
+        self.gym.set_actor_root_state_tensor_indexed(
+            self.sim, gymtorch.unwrap_tensor(self._root_state),
+            gymtorch.unwrap_tensor(all_idx), len(all_idx))
+        self.reset_cam()
+        self._refresh()
+
+        self.task_visibility = visibility
+        return visibility
+
     def make_obs_data(self, col_result):
         obs_dir = self.obs_dir
         # Remove stale PLYs from prior runs of the same task to keep PLY count
@@ -1314,7 +1502,9 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
         import glob
         for old in glob.glob(f"{obs_dir}/ply/pc_robot_t{self._task_idx}_*.ply"):
             os.remove(old)
-        pc_cams, pc_robots = [], []
+        for old in glob.glob(f"{obs_dir}/ply/pc_gripper_t{self._task_idx}_*.ply"):
+            os.remove(old)
+        pc_cams, pc_robots, pc_grippers = [], [], []
         for i in range(self.num_envs):
             pc_cam = self.ts['pc_cams'][i]
             pc_cam_path = f"ply/pc_cam_t{self._task_idx}.ply"
@@ -1323,20 +1513,31 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
                 col_obs = np.where(col_result['obs_collision'][i][j])[0]
                 col_qpos = col_result['obs_qpos'][i][j]
                 self._update_pykin_robot_state(col_qpos)
-                pc_robot = self.gen_pc_from_pykin_robot(points=self.mesh_points, 
+                pc_robot = self.gen_pc_from_pykin_robot(points=self.mesh_points,
                                                         link_names=self.mesh_links)
                 pc_robot_path = f"ply/pc_robot_t{self._task_idx}_{j}.ply"
                 self.save_pc(pc_robot, f"{obs_dir}/{pc_robot_path}")
                 pc_cams.append(pc_cam_path)
                 pc_robots.append(pc_robot_path)
-        
+                if self.save_gripper:
+                    # Same qpos / open-gripper state; fixed sampling spec.
+                    # NOTE: no seed here — seeding would reset the global RNG and
+                    # alter the next task's grasp sampling.
+                    pc_gripper = self.gen_pc_from_pykin_robot(points=GRIPPER_PLY_SAMPLE['points'],
+                                                              link_names=GRIPPER_PLY_SAMPLE['links'])
+                    pc_gripper_path = f"ply/pc_gripper_t{self._task_idx}_{j}.ply"
+                    self.save_pc(pc_gripper, f"{obs_dir}/{pc_gripper_path}")
+                    pc_grippers.append(pc_gripper_path)
+
         pc_cams = np.asarray(pc_cams)
         pc_robots = np.asarray(pc_robots)
+        pc_grippers = np.asarray(pc_grippers)
         eef = col_result['obs_eef'].reshape(-1, *col_result['obs_eef'].shape[2:])
         qpos = col_result['obs_qpos'].reshape(-1, *col_result['obs_qpos'].shape[2:])
         collision = col_result['obs_collision'].reshape(-1, *col_result['obs_collision'].shape[2:])
         grasp = col_result['obs_grasp'].reshape(-1, *col_result['obs_grasp'].shape[2:])
         targets = col_result['obs_target'].reshape(-1)
+        link_collision = col_result['obs_link_collision'].reshape(-1, *col_result['obs_link_collision'].shape[2:])
         obs_ids = np.asarray(self.obs_ids).reshape(-1)
 
         obs_data = {
@@ -1347,8 +1548,11 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
             'pc_cam': pc_cams,
             'pc_robot': pc_robots,
             'target': targets,
+            'link_collision': link_collision,
             'obs_ids': obs_ids
         }
+        if self.save_gripper:
+            obs_data['pc_gripper'] = pc_grippers
 
         print("Final dataset shapes: eef {}, qpos {}, collision {}, grasp {}, pc_cams {}, pc_robots {}, obs_ids {}".format(
             eef.shape, qpos.shape, collision.shape, grasp.shape, pc_cams.shape, pc_robots.shape, obs_ids.shape
@@ -1592,7 +1796,11 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
         self.log_video(rgb)
         
         self.set_task_snapshot()
-                
+
+        # Per-object visibility (remote-stage solo captures); render-only, no sim-state side effects
+        if self.save_visibility:
+            self.compute_visibility()
+
         # Sample Good Grasp Pose
         gp_result = self.annotated_grasp_pose()
 
@@ -1623,6 +1831,20 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
             f.create_dataset("pc_robot", data=np.asarray(obs_data['pc_robot'], dtype=str_dtype))
             f.create_dataset("target", data=np.asarray(obs_data['target'], dtype=np.int32))
             f.create_dataset("obs_ids", data=np.asarray(obs_data['obs_ids'], dtype=np.int32))
+            # Per-link collision over ALL registered robot collision links;
+            # link_names[k] is the link of column link_collision[:, k].
+            f.create_dataset("link_collision", data=np.asarray(obs_data['link_collision'], dtype=np.bool8))
+            f.create_dataset("link_names", data=np.asarray(self.collision_link_names, dtype=str_dtype))
+            if self.save_gripper:
+                f.create_dataset("pc_gripper", data=np.asarray(obs_data['pc_gripper'], dtype=str_dtype))
+            if self.save_visibility:
+                # Aligned with obs_ids order (env-major), plus one trailing element per
+                # env for the scene aggregate — same convention as collision's last column.
+                vis = np.asarray([self.task_visibility[i][j]
+                                  for i in range(self.num_envs)
+                                  for j in (list(self.obs_ids[i]) + ['scene'])],
+                                 dtype=np.float32)
+                f.create_dataset("visibility", data=vis)
 
         # self.set_default_color()
 

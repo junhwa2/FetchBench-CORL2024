@@ -112,14 +112,15 @@ obs_data_gen:
   filter_cap_floor: 0.5                      # FPS floor for (2)(3); fraction of pose floor (1.0 = full pose floor as in (1))
 
   max_num_task_cand_obj: null # null means variable num_task_cand_obj across different tasks
-  
+
+  # Per-object visibility (occlusion ratio) via remote-stage solo captures
+  save_visibility: True                      # compute per-object visibility and save it (console + h5 + debug seg PNGs)
+  save_gripper: True                         # also save gripper-only PLYs (fixed GRIPPER_PLY_SAMPLE spec) + h5 pc_gripper paths
+
   pc_new_id_method: 'valid' # options are {'all', 'valid'} 
   pc_bound_option: 'panda_w_gripper_sphere' # options are {'panda_cube', 'panda_sphere', 'panda_w_gripper_cube', 'panda_w_gripper_sphere'}
   pc_voxel_size: 0.015 # downample voxel size
-  mesh_sample_points: 100000
-  mesh_sample_links: ["panda_link4", "panda_link5", "panda_link6", "panda_link7", 
-                      "panda_hand", "panda_leftfinger", "panda_rightfinger"]
-  
+
   robot_collision_model:
     robot_path: "assets/urdf/franka_description/robots/franka_r3_cvx_pykin.urdf"
     offset:
