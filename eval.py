@@ -43,6 +43,17 @@ from pykin.collision.collision_manager import CollisionManager
 from pykin.kinematics.transform import Transform
 from pykin.robots.single_arm import SingleArm
 
+from pred_stat import (
+    ArrayTriple,
+    _parse_t_ratio,
+    _scene_category,
+    _t_index,
+    compute_collision_metrics,
+    compute_feasibility_metrics,
+    compute_visibility_metrics,
+    pad_and_concat,
+)
+
 GRN_PATH = "third_party/geometric_reasoning_networks"
 sys.path.append(GRN_PATH)
 from Network import GRN
@@ -56,25 +67,6 @@ try:
     from policy.collision_checker_custom import CabinetSceneCollisionChecker, NNSceneCollisionChecker
 except ImportError:
     Robot = CabinetSceneCollisionChecker = NNSceneCollisionChecker = None
-
-# Result type alias: (label, pred, time, category, t_idx)
-# category: per-row str array; t_idx: per-row int array (parsed from filename obstruction_data_t<N>.h5)
-ArrayTriple = Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
-
-_T_RE = re.compile(r"_t(\d+)\.(?:h5|pt)$")
-
-
-def _scene_category(h5_path: Path, root: Path) -> str:
-    rel_parts = h5_path.resolve().relative_to(root).parts
-    return rel_parts[0] if len(rel_parts) > 1 else "<root>"
-
-
-def _t_index(h5_path: Path) -> int:
-    m = _T_RE.search(h5_path.name)
-    if m is None:
-        raise ValueError(f"Cannot parse t-index from filename: {h5_path.name}")
-    return int(m.group(1))
-
 
 def _pred_out_path(log_dir: Path, root: Path, h5_path: Path) -> Path:
     """Mirror the input scene hierarchy under log_dir: e.g.
@@ -100,37 +92,30 @@ def _grn_pred_out_path(log_dir: Path, root: Path, h5_path: Path) -> Path:
     return log_dir.joinpath(*parent_parts, stem + "_pred.h5")
 
 
-def _write_pred_h5(out_path: Path, **datasets) -> None:
+# Datasets copied verbatim from the source obstruction h5 into each pred h5
+# (same set as VORM's save_output_h5), so downstream metric analysis can slice
+# by visibility / link / target without re-opening the source files.
+SOURCE_PASSTHROUGH_KEYS = ("link_collision", "link_names", "obs_ids", "target", "visibility")
+
+
+def _write_pred_h5(out_path: Path, source_h5: Optional[Path] = None, **datasets) -> None:
     """Write a per-scene-task prediction h5. Pass any of:
     collision_label/pred/prob, feasibility_label/pred/prob. None values are
-    skipped. label/pred are stored as int8, prob as float32 (matching the
-    reference *_pred.h5 layout, minus valid_mask)."""
+    skipped. Everything is stored as float32 (matching the in-memory
+    convention, so a torchmetrics pass over reloaded files needs no cast).
+    When source_h5 is given, SOURCE_PASSTHROUGH_KEYS datasets present in it are
+    copied as-is (dtype/shape/attrs preserved; missing keys are skipped)."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with h5py.File(out_path, "w") as lf:
         for k, v in datasets.items():
             if v is None:
                 continue
-            dtype = np.float32 if k.endswith("_prob") else np.int8
-            lf.create_dataset(k, data=np.asarray(v).astype(dtype))
-
-
-def _parse_t_ratio(spec: str, total: int) -> List[Tuple[str, int, int]]:
-    """Parse a 3-digit ratio like '111' or '123' and split [0..total-1] into
-    (low, mid, high) bins proportionally. Returns [(name, lo, hi)] inclusive."""
-    if len(spec) != 3 or not spec.isdigit():
-        raise ValueError(f"--t-ratio must be 3 digits (e.g., '111' or '123'), got: {spec!r}")
-    ratios = [int(d) for d in spec]
-    total_ratio = sum(ratios)
-    if total_ratio == 0:
-        raise ValueError("--t-ratio sum must be positive")
-    boundaries = [0]
-    acc = 0
-    for r in ratios:
-        acc += r
-        boundaries.append(round(total * acc / total_ratio))
-    boundaries[-1] = total
-    names = ["low", "mid", "high"]
-    return [(names[i], boundaries[i], boundaries[i + 1] - 1) for i in range(3)]
+            lf.create_dataset(k, data=np.asarray(v).astype(np.float32))
+        if source_h5 is not None:
+            with h5py.File(source_h5, "r") as src:
+                for key in SOURCE_PASSTHROUGH_KEYS:
+                    if key in src and key not in lf:
+                        src.copy(key, lf)
 
 
 def build_pykin_world_from_ply(
@@ -198,32 +183,6 @@ def build_pykin_robot_from_pc_robot_ply(
         return manager, None
     manager.add_object(name="robot", gtype="mesh", gparam=mesh, h_mat=Transform().h_mat)
     return manager, mesh
-
-
-def pad_and_concat(
-    all_labels: List[np.ndarray],
-    all_preds: List[np.ndarray],
-    all_times: List[np.ndarray],
-    all_categories: List[np.ndarray],
-    all_t_idx: List[np.ndarray],
-) -> ArrayTriple:
-    max_cols = max(x.shape[1] for x in all_labels)
-    for i in range(len(all_labels)):
-        if all_labels[i].shape[1] < max_cols:
-            out = np.zeros((all_labels[i].shape[0], max_cols), dtype=np.bool_)
-            out[:, :all_labels[i].shape[1]] = all_labels[i]
-            all_labels[i] = out
-        if all_preds[i].shape[1] < max_cols:
-            out = np.zeros((all_preds[i].shape[0], max_cols), dtype=all_preds[i].dtype)
-            out[:, :all_preds[i].shape[1]] = all_preds[i]
-            all_preds[i] = out
-    return (
-        np.concatenate(all_labels),
-        np.concatenate(all_preds),
-        np.concatenate(all_times),
-        np.concatenate(all_categories),
-        np.concatenate(all_t_idx),
-    )
 
 
 def visualize_trimesh_pred_collision(
@@ -297,6 +256,7 @@ def build_fcl_arrays(
     log_dir: Optional[Path],
     visualize: bool = False,
     robot_geom: str = "urdf",
+    threshold: float = 0.5,
 ) -> Tuple[ArrayTriple, ArrayTriple]:
     if robot_geom not in ("urdf", "pc"):
         raise ValueError(f"Unknown robot_geom: {robot_geom!r} (expected 'urdf' or 'pc')")
@@ -326,7 +286,6 @@ def build_fcl_arrays(
         pykin_robot_collision_urdf.setup_robot_collision(pykin_robot, geom=rcm['geom'])
 
     world_cache: Dict[str, Tuple[CollisionManager, Dict[int, trimesh.Trimesh], Dict[int, np.ndarray]]] = {}
-    robot_cache: Dict[str, Tuple[CollisionManager, Optional[trimesh.Trimesh]]] = {}
     all_c_labels: List[np.ndarray] = []
     all_c_preds: List[np.ndarray] = []
     all_c_times: List[np.ndarray] = []
@@ -372,10 +331,12 @@ def build_fcl_arrays(
                         pykin_robot_collision_urdf.set_transform(name=link, h_mat=info[3])
                 pykin_robot_collision = pykin_robot_collision_urdf
             else:  # pc
-                robot_key = str((scene_dir / pc_robot_rel).resolve())
-                if robot_key not in robot_cache:
-                    robot_cache[robot_key] = build_pykin_robot_from_pc_robot_ply(Path(robot_key), pitch)
-                pykin_robot_collision, robot_mesh = robot_cache[robot_key]
+                # pc_robot ply is unique per row (per-qpos rendered surface), so
+                # caching gives no reuse and only accumulates memory — build and
+                # discard per row
+                pykin_robot_collision, robot_mesh = build_pykin_robot_from_pc_robot_ply(
+                    (scene_dir / pc_robot_rel).resolve(), pitch
+                )
 
             cache_key = str((scene_dir / pc_cam_rel).resolve())
             if cache_key not in world_cache:
@@ -418,20 +379,28 @@ def build_fcl_arrays(
                             robot_mesh=robot_mesh,
                         )
 
+        # Continuous-prob formulation (FCL: prob == pred in {0,1}, so results match
+        # the previous binary derivation bit-for-bit):
+        #   feasible iff no object collides  ⟺  max collision prob < threshold
+        #   feas_prob > 1 - threshold  ⟺  ~any(collision_prob >= threshold)
+        # feas_label = (~collision_label.any(axis=1)).reshape(-1, 1).astype(np.float32)
+        # feas_pred = (~collision_pred.astype(bool).any(axis=1)).reshape(-1, 1).astype(np.float32)
         feas_label = (~collision_label.any(axis=1)).reshape(-1, 1).astype(np.float32)
-        feas_pred = (~collision_pred.astype(bool).any(axis=1)).reshape(-1, 1).astype(np.float32)
+        feas_prob = (1.0 - collision_pred.max(axis=1)).reshape(-1, 1).astype(np.float32)  # FCL: prob==pred
+        feas_pred = (feas_prob > 1.0 - threshold).astype(np.float32)
         feas_time = collision_time
 
         if log_dir is not None:
             # FCL is binary (no probability), so collision_prob == collision_pred.
             _write_pred_h5(
                 _pred_out_path(log_dir, root, h5_path),
+                source_h5=h5_path,
                 collision_label=collision_label,
                 collision_pred=collision_pred,
                 collision_prob=collision_pred,
                 feasibility_label=feas_label,
                 feasibility_pred=feas_pred,
-                feasibility_prob=feas_pred,
+                feasibility_prob=feas_prob,
             )
         cats_c = np.full(collision_label.shape[0], category, dtype=object)
         cats_f = np.full(feas_label.shape[0], category, dtype=object)
@@ -447,6 +416,12 @@ def build_fcl_arrays(
         all_f_times.append(feas_time)
         all_f_cats.append(cats_f)
         all_f_tidx.append(tidx_f)
+
+        if robot_geom == "pc":
+            # pc_cam plys are per-task, so entries are never reused after this
+            # file; without this the cache grows unboundedly over 1000+ files
+            # and the process gets OOM-killed
+            world_cache.clear()
 
     c_result = pad_and_concat(all_c_labels, all_c_preds, all_c_times, all_c_cats, all_c_tidx)
     f_result = pad_and_concat(all_f_labels, all_f_preds, all_f_times, all_f_cats, all_f_tidx)
@@ -648,6 +623,7 @@ def build_cbn_arrays(
             # CBN/SCN produce only pose-level feasibility (binary): prob == pred.
             _write_pred_h5(
                 _pred_out_path(log_dir, root, h5_path),
+                source_h5=h5_path,
                 feasibility_label=feas_label,
                 feasibility_pred=feas_pred,
                 feasibility_prob=feas_pred,
@@ -769,6 +745,7 @@ def build_scn_arrays(
             # CBN/SCN produce only pose-level feasibility (binary): prob == pred.
             _write_pred_h5(
                 _pred_out_path(log_dir, root, h5_path),
+                source_h5=h5_path,
                 feasibility_label=feas_label,
                 feasibility_pred=feas_pred,
                 feasibility_prob=feas_pred,
@@ -928,6 +905,7 @@ def build_grn_arrays(
 
             _write_pred_h5(
                 _grn_pred_out_path(log_dir, root, h5_path),
+                source_h5=obs_h5,
                 collision_label=obs_collision,           # verbatim → sim assertion passes
                 collision_pred=(preds_obs >= 0.5),
                 collision_prob=preds_obs,
@@ -953,598 +931,15 @@ def build_grn_arrays(
     return c_result, f_result
 
 
-_METRIC_KEYS: List[str] = [
-    "accuracy", "precision", "recall", "f1", "ap",
-    "auroc", "specificity", "balanced_acc",
-    "prevalence", "n_positive", "n_total",
-]
-
-
-def _fmt_metrics_msg(m: Dict[str, float]) -> str:
-    parts = []
-    for k in _METRIC_KEYS:
-        v = m[k]
-        parts.append(f"{k}={v}" if isinstance(v, int) else f"{k}={v:.6f}")
-    return ", ".join(parts)
-
-
-def _metric_row_values(m: Dict[str, float]) -> List:
-    return [m[k] if isinstance(m[k], int) else f"{m[k]:.6f}" for k in _METRIC_KEYS]
-
-
-def _collision_metrics_subset(c_label: np.ndarray, c_pred: np.ndarray, threshold: float) -> Dict[str, float]:
-    num_labels = c_label.shape[1]
-    target = torch.from_numpy(c_label.astype(np.int64))
-    pred_float = torch.from_numpy(c_pred.astype(np.float32))
-    kwargs = {"num_labels": num_labels, "average": "micro"}
-    kwargs_t = {**kwargs, "threshold": threshold}
-    metrics = {
-        # prevalence-sensitive
-        "accuracy":    float(MultilabelAccuracy(**kwargs_t)(pred_float, target).item()),
-        "precision":   float(MultilabelPrecision(**kwargs_t)(pred_float, target).item()),
-        "recall":      float(MultilabelRecall(**kwargs_t)(pred_float, target).item()),
-        "f1":          float(MultilabelF1Score(**kwargs_t)(pred_float, target).item()),
-        "ap":          float(MultilabelAveragePrecision(**kwargs)(pred_float, target).item()),
-        # prevalence-robust
-        "auroc":       float(MultilabelAUROC(**kwargs)(pred_float, target).item()),
-        "specificity": float(MultilabelSpecificity(**kwargs_t)(pred_float, target).item()),
-        # prevalence stats
-        "prevalence":  float(target.float().mean().item()),
-        "n_positive":  int(target.sum().item()),
-        "n_total":     int(target.numel()),
-    }
-    metrics["balanced_acc"] = 0.5 * (metrics["recall"] + metrics["specificity"])
-    return metrics
-
-
-_MATCHED_KEYS: List[str] = [
-    "accuracy", "precision", "recall", "f1",
-    "specificity", "balanced_acc",
-]
-
-
-def _binary_metrics_on_flat(
-    flat_label: np.ndarray, flat_pred: np.ndarray, threshold: float
-) -> Dict[str, float]:
-    target = torch.from_numpy(flat_label.astype(np.int64))
-    pred_float = torch.from_numpy(flat_pred.astype(np.float32))
-    out = {
-        "accuracy":    float(BinaryAccuracy(threshold=threshold)(pred_float, target).item()),
-        "precision":   float(BinaryPrecision(threshold=threshold)(pred_float, target).item()),
-        "recall":      float(BinaryRecall(threshold=threshold)(pred_float, target).item()),
-        "f1":          float(BinaryF1Score(threshold=threshold)(pred_float, target).item()),
-        "specificity": float(BinarySpecificity(threshold=threshold)(pred_float, target).item()),
-    }
-    out["balanced_acc"] = 0.5 * (out["recall"] + out["specificity"])
-    return out
-
-
-def _collision_metrics_matched(
-    c_label: np.ndarray,
-    c_pred: np.ndarray,
-    threshold: float,
-    target_prevalence: float,
-    n_seeds: int = 10,
-) -> Dict[str, float]:
-    """Cell-level flatten then resample a single class so the flat prevalence matches
-    target_prevalence. If target_prevalence is at or above the natural prevalence,
-    negatives are downsampled (raises prevalence); if below, positives are
-    downsampled (lowers prevalence). Repeat with n_seeds RNG seeds and return, for
-    each metric in _MATCHED_KEYS, the across-seed mean ('<metric>_matched') and std
-    ('<metric>_matched_std'), plus the post-resample sample counts
-    ('matched_n_positive', 'matched_n_total').
-    Raises ValueError if a class is empty or too small to reach target_prevalence."""
-    flat_label = c_label.flatten().astype(np.int64)
-    flat_pred = c_pred.flatten().astype(np.float32)
-    pos_idx = np.where(flat_label == 1)[0]
-    neg_idx = np.where(flat_label == 0)[0]
-    n_pos = len(pos_idx)
-    n_neg = len(neg_idx)
-
-    if n_pos == 0:
-        raise ValueError("No positive samples in this subset; cannot match prevalence.")
-    if n_neg == 0:
-        raise ValueError("No negative samples in this subset; cannot match prevalence.")
-    if not (0.0 < target_prevalence < 1.0):
-        raise ValueError(f"target_prevalence must be in (0, 1), got {target_prevalence}")
-
-    natural_prevalence = n_pos / (n_pos + n_neg)
-    if target_prevalence >= natural_prevalence:
-        # downsample negatives to raise prevalence toward the target
-        n_pos_keep = n_pos
-        n_neg_keep = int(round(n_pos * (1.0 - target_prevalence) / target_prevalence))
-        if n_neg_keep > n_neg:
-            raise ValueError(
-                f"Not enough negatives to reach target_prevalence={target_prevalence:.6f}: "
-                f"need {n_neg_keep}, have {n_neg}."
-            )
-        resample_neg = True
-    else:
-        # downsample positives to lower prevalence toward the target
-        n_neg_keep = n_neg
-        n_pos_keep = int(round(n_neg * target_prevalence / (1.0 - target_prevalence)))
-        if n_pos_keep > n_pos:
-            raise ValueError(
-                f"Not enough positives to reach target_prevalence={target_prevalence:.6f}: "
-                f"need {n_pos_keep}, have {n_pos}."
-            )
-        resample_neg = False
-
-    per_seed: List[Dict[str, float]] = []
-    for seed in range(n_seeds):
-        rng = np.random.default_rng(seed)
-        if resample_neg:
-            sampled_neg = rng.choice(neg_idx, size=n_neg_keep, replace=False)
-            keep_idx = np.concatenate([pos_idx, sampled_neg])
-        else:
-            sampled_pos = rng.choice(pos_idx, size=n_pos_keep, replace=False)
-            keep_idx = np.concatenate([sampled_pos, neg_idx])
-        per_seed.append(_binary_metrics_on_flat(
-            flat_label[keep_idx], flat_pred[keep_idx], threshold
-        ))
-
-    out: Dict[str, float] = {}
-    for k in _MATCHED_KEYS:
-        vals = [m[k] for m in per_seed]
-        out[f"{k}_matched"] = float(np.mean(vals))
-        out[f"{k}_matched_std"] = float(np.std(vals))
-    out["matched_n_positive"] = int(n_pos_keep)
-    out["matched_n_total"] = int(n_pos_keep + n_neg_keep)
-    return out
-
-
-def _feasibility_metrics_matched(
-    f_label: np.ndarray,
-    f_pred: np.ndarray,
-    threshold: float,
-    target_prevalence: float,
-    n_seeds: int = 10,
-) -> Dict[str, float]:
-    """Same flatten-and-downsample procedure as `_collision_metrics_matched`,
-    but spelled with the feasibility name for clarity at call sites."""
-    return _collision_metrics_matched(f_label, f_pred, threshold, target_prevalence, n_seeds)
-
-
-def _matched_csv_header_cols() -> List[str]:
-    return (
-        ["target_prevalence"]
-        + [f"{k}_matched" for k in _MATCHED_KEYS]
-        + [f"{k}_matched_std" for k in _MATCHED_KEYS]
-        + ["matched_n_positive", "matched_n_total"]
-    )
-
-
-def _matched_csv_row_values(target_p: Optional[float], matched: Optional[Dict[str, float]]) -> List[str]:
-    n_cols = 1 + 2 * len(_MATCHED_KEYS) + 2
-    if matched is None or target_p is None:
-        return [""] * n_cols
-    return (
-        [f"{target_p:.6f}"]
-        + [f"{matched[f'{k}_matched']:.6f}" for k in _MATCHED_KEYS]
-        + [f"{matched[f'{k}_matched_std']:.6f}" for k in _MATCHED_KEYS]
-        + [str(matched["matched_n_positive"]), str(matched["matched_n_total"])]
-    )
-
-
-def _across_axis_f1_matched_stats(
-    items: List[Dict],
-) -> Tuple[Optional[float], Optional[float]]:
-    """Mean/std of `f1_matched` across per-category or per-t-bin entries.
-    Entries whose matched dict is None (e.g., a subgroup with no positives or
-    too few negatives to reach the target prevalence) are skipped. Returns
-    (None, None) when no usable entry remains."""
-    vals = [
-        b["matched"]["f1_matched"]
-        for b in items
-        if b.get("matched") is not None
-    ]
-    if not vals:
-        return None, None
-    return float(np.mean(vals)), float(np.std(vals))
-
-
-def _fmt_optional(v: Optional[float]) -> str:
-    return "" if v is None else f"{v:.6f}"
-
-
-_F1_SPREAD_COLS: List[str] = [
-    "f1_matched_across_cats_mean",
-    "f1_matched_across_cats_std",
-    "f1_matched_across_tbins_mean",
-    "f1_matched_across_tbins_std",
-]
-
-
-def _fmt_matched_msg(matched: Dict[str, float]) -> str:
-    parts = [
-        f"{k}={matched[f'{k}_matched']:.4f}±{matched[f'{k}_matched_std']:.4f}"
-        for k in _MATCHED_KEYS
-    ]
-    parts.append(f"matched_n_positive={matched['matched_n_positive']}")
-    parts.append(f"matched_n_total={matched['matched_n_total']}")
-    return ", ".join(parts)
-
-
-def compute_collision_metrics(
-    c_result: ArrayTriple,
-    run_id: str,
-    obstruction_root: str,
-    method_str: str,
-    no_save: bool,
-    t_bins: List[Tuple[str, int, int]],
-    threshold: float,
-    log_dir: Optional[Path] = None,
-) -> None:
-    c_label, c_pred, c_time, c_cat, c_tidx = c_result
-
-    metrics = _collision_metrics_subset(c_label, c_pred, threshold)
-    print(
-        f"[collision][overall] {_fmt_metrics_msg(metrics)}, "
-        f"collision_time={c_time.mean()*1000:.6f}ms"
-    )
-
-    # Per-category natural metrics (also keep label/pred slices for matched eval)
-    per_cat: List[Dict] = []
-    for cat in sorted(set(c_cat.tolist())):
-        mask = c_cat == cat
-        sub_label = c_label[mask]
-        sub_pred = c_pred[mask]
-        m = _collision_metrics_subset(sub_label, sub_pred, threshold)
-        t_mean = float(c_time[mask].mean())
-        per_cat.append({
-            "name": cat,
-            "natural": m,
-            "t_mean": t_mean,
-            "n": int(mask.sum()),
-            "label": sub_label,
-            "pred": sub_pred,
-        })
-        print(
-            f"[collision][{cat}] n={int(mask.sum())} {_fmt_metrics_msg(m)}, "
-            f"collision_time={t_mean*1000:.6f}ms"
-        )
-
-    # Matched metrics across categories (target = overall pooled prevalence)
-    cat_target_p: Optional[float] = metrics["prevalence"] if per_cat else None
-    for b in per_cat:
-        b["target_prevalence"] = cat_target_p
-        b["matched"] = None
-        if cat_target_p is None:
-            continue
-        try:
-            b["matched"] = _collision_metrics_matched(
-                b["label"], b["pred"], threshold, cat_target_p, n_seeds=10,
-            )
-            print(
-                f"[collision][{b['name']}] matched (target_p={cat_target_p:.6f}): "
-                f"{_fmt_matched_msg(b['matched'])}"
-            )
-        except ValueError as e:
-            print(f"[WARN] matched skipped for category={b['name']}: {e}")
-
-    # Per-tbin natural metrics
-    per_tbin: List[Dict] = []
-    for name, lo, hi in t_bins:
-        mask = (c_tidx >= lo) & (c_tidx <= hi)
-        n = int(mask.sum())
-        if n == 0:
-            print(f"[collision][t:{name}({lo}-{hi})] n=0 (no rows)")
-            continue
-        sub_label = c_label[mask]
-        sub_pred = c_pred[mask]
-        m = _collision_metrics_subset(sub_label, sub_pred, threshold)
-        t_mean = float(c_time[mask].mean())
-        per_tbin.append({
-            "name": name,
-            "lo": lo,
-            "hi": hi,
-            "natural": m,
-            "t_mean": t_mean,
-            "n": n,
-            "label": sub_label,
-            "pred": sub_pred,
-        })
-        print(
-            f"[collision][t:{name}({lo}-{hi})] n={n} {_fmt_metrics_msg(m)}, "
-            f"collision_time={t_mean*1000:.6f}ms"
-        )
-
-    # Matched metrics across t-bins (target = overall pooled prevalence)
-    tbin_target_p: Optional[float] = metrics["prevalence"] if per_tbin else None
-    for b in per_tbin:
-        b["target_prevalence"] = tbin_target_p
-        b["matched"] = None
-        if tbin_target_p is None:
-            continue
-        try:
-            b["matched"] = _collision_metrics_matched(
-                b["label"], b["pred"], threshold, tbin_target_p, n_seeds=10,
-            )
-            print(
-                f"[collision][t:{b['name']}({b['lo']}-{b['hi']})] matched "
-                f"(target_p={tbin_target_p:.6f}): {_fmt_matched_msg(b['matched'])}"
-            )
-        except ValueError as e:
-            print(f"[WARN] matched skipped for t_bin={b['name']}: {e}")
-
-    if no_save:
-        return
-
-    # Overall CSV: single pooled row. Per-cat / per-tbin matched F1 spread
-    # (mean, std) is appended so cross-axis variability is visible alongside
-    # the pooled metrics. Spread cells are blank if matching failed everywhere.
-    cat_f1_mean, cat_f1_std = _across_axis_f1_matched_stats(per_cat)
-    tbin_f1_mean, tbin_f1_std = _across_axis_f1_matched_stats(per_tbin)
-    csv_path = Path("logs") / "collision_metrics.csv"
-    write_header = not csv_path.exists() or csv_path.stat().st_size == 0
-    with csv_path.open("a", encoding="utf-8", newline="") as f:
-        writer = csv.writer(f)
-        if write_header:
-            writer.writerow(["run_id", "obstruction_root", "method",
-                             *_METRIC_KEYS, "avg_collision_time",
-                             *_F1_SPREAD_COLS])
-        writer.writerow([
-            run_id, obstruction_root, method_str,
-            *_metric_row_values(metrics), f"{c_time.mean():.6f}",
-            _fmt_optional(cat_f1_mean), _fmt_optional(cat_f1_std),
-            _fmt_optional(tbin_f1_mean), _fmt_optional(tbin_f1_std),
-        ])
-    print(f"[INFO] Saved collision metrics CSV to {csv_path}")
-
-    per_xx_dir = log_dir if log_dir is not None else Path("logs")
-
-    # Per-category CSV (existing columns kept; matched columns appended at end)
-    per_cat_csv = per_xx_dir / "collision_per_category_metrics.csv"
-    write_header = not per_cat_csv.exists() or per_cat_csv.stat().st_size == 0
-    with per_cat_csv.open("a", encoding="utf-8", newline="") as f:
-        writer = csv.writer(f)
-        if write_header:
-            writer.writerow(["run_id", "obstruction_root", "method", "category", "n",
-                             *_METRIC_KEYS, "avg_collision_time",
-                             *_matched_csv_header_cols()])
-        for b in per_cat:
-            writer.writerow([
-                run_id, obstruction_root, method_str, b["name"], b["n"],
-                *_metric_row_values(b["natural"]), f"{b['t_mean']:.6f}",
-                *_matched_csv_row_values(b["target_prevalence"], b["matched"]),
-            ])
-        # 'total' row: natural metrics on the full pooled data (matched cols blank)
-        writer.writerow([
-            run_id, obstruction_root, method_str, "total", c_label.shape[0],
-            *_metric_row_values(metrics), f"{c_time.mean():.6f}",
-            *_matched_csv_row_values(None, None),
-        ])
-    print(f"[INFO] Saved per-category collision metrics CSV to {per_cat_csv}")
-
-    # Per-t-bin CSV (existing columns kept; matched columns appended at end)
-    per_tbin_csv = per_xx_dir / "collision_per_t_bin_metrics.csv"
-    write_header = not per_tbin_csv.exists() or per_tbin_csv.stat().st_size == 0
-    with per_tbin_csv.open("a", encoding="utf-8", newline="") as f:
-        writer = csv.writer(f)
-        if write_header:
-            writer.writerow(["run_id", "obstruction_root", "method", "t_bin", "t_lo", "t_hi", "n",
-                             *_METRIC_KEYS, "avg_collision_time",
-                             *_matched_csv_header_cols()])
-        for b in per_tbin:
-            writer.writerow([
-                run_id, obstruction_root, method_str, b["name"], b["lo"], b["hi"], b["n"],
-                *_metric_row_values(b["natural"]), f"{b['t_mean']:.6f}",
-                *_matched_csv_row_values(b["target_prevalence"], b["matched"]),
-            ])
-        # 'total' row: natural metrics on the full pooled data, t range = all bins
-        t_lo_all = t_bins[0][1] if t_bins else 0
-        t_hi_all = t_bins[-1][2] if t_bins else 0
-        writer.writerow([
-            run_id, obstruction_root, method_str, "total", t_lo_all, t_hi_all, c_label.shape[0],
-            *_metric_row_values(metrics), f"{c_time.mean():.6f}",
-            *_matched_csv_row_values(None, None),
-        ])
-    print(f"[INFO] Saved per-t-bin collision metrics CSV to {per_tbin_csv}")
-
-
-def _feasibility_metrics_subset(f_label: np.ndarray, f_pred: np.ndarray, threshold: float) -> Dict[str, float]:
-    target = torch.from_numpy(f_label.reshape(-1).astype(np.int64))
-    pred_float = torch.from_numpy(f_pred.reshape(-1).astype(np.float32))
-    metrics = {
-        # prevalence-sensitive
-        "accuracy":    float(BinaryAccuracy(threshold=threshold)(pred_float, target).item()),
-        "precision":   float(BinaryPrecision(threshold=threshold)(pred_float, target).item()),
-        "recall":      float(BinaryRecall(threshold=threshold)(pred_float, target).item()),
-        "f1":          float(BinaryF1Score(threshold=threshold)(pred_float, target).item()),
-        "ap":          float(BinaryAveragePrecision()(pred_float, target).item()),
-        # prevalence-robust
-        "auroc":       float(BinaryAUROC()(pred_float, target).item()),
-        "specificity": float(BinarySpecificity(threshold=threshold)(pred_float, target).item()),
-        # prevalence stats
-        "prevalence":  float(target.float().mean().item()),
-        "n_positive":  int(target.sum().item()),
-        "n_total":     int(target.numel()),
-    }
-    metrics["balanced_acc"] = 0.5 * (metrics["recall"] + metrics["specificity"])
-    return metrics
-
-
-def compute_feasibility_metrics(
-    f_result: ArrayTriple,
-    run_id: str,
-    obstruction_root: str,
-    method_str: str,
-    no_save: bool,
-    t_bins: List[Tuple[str, int, int]],
-    threshold: float,
-    log_dir: Optional[Path] = None,
-) -> None:
-    f_label, f_pred, f_time, f_cat, f_tidx = f_result
-
-    metrics = _feasibility_metrics_subset(f_label, f_pred, threshold)
-    print(
-        f"[feasibility][overall] {_fmt_metrics_msg(metrics)}, "
-        f"feasibility_time={f_time.mean()*1000:.6f}ms"
-    )
-
-    # Per-category natural metrics (also keep label/pred slices for matched eval)
-    per_cat: List[Dict] = []
-    for cat in sorted(set(f_cat.tolist())):
-        mask = f_cat == cat
-        sub_label = f_label[mask]
-        sub_pred = f_pred[mask]
-        m = _feasibility_metrics_subset(sub_label, sub_pred, threshold)
-        t_mean = float(f_time[mask].mean())
-        per_cat.append({
-            "name": cat,
-            "natural": m,
-            "t_mean": t_mean,
-            "n": int(mask.sum()),
-            "label": sub_label,
-            "pred": sub_pred,
-        })
-        print(
-            f"[feasibility][{cat}] n={int(mask.sum())} {_fmt_metrics_msg(m)}, "
-            f"feasibility_time={t_mean*1000:.6f}ms"
-        )
-
-    # Matched metrics across categories (target = overall pooled prevalence)
-    cat_target_p: Optional[float] = metrics["prevalence"] if per_cat else None
-    for b in per_cat:
-        b["target_prevalence"] = cat_target_p
-        b["matched"] = None
-        if cat_target_p is None:
-            continue
-        try:
-            b["matched"] = _feasibility_metrics_matched(
-                b["label"], b["pred"], threshold, cat_target_p, n_seeds=10,
-            )
-            print(
-                f"[feasibility][{b['name']}] matched (target_p={cat_target_p:.6f}): "
-                f"{_fmt_matched_msg(b['matched'])}"
-            )
-        except ValueError as e:
-            print(f"[WARN] matched skipped for category={b['name']}: {e}")
-
-    # Per-tbin natural metrics
-    per_tbin: List[Dict] = []
-    for name, lo, hi in t_bins:
-        mask = (f_tidx >= lo) & (f_tidx <= hi)
-        n = int(mask.sum())
-        if n == 0:
-            print(f"[feasibility][t:{name}({lo}-{hi})] n=0 (no rows)")
-            continue
-        sub_label = f_label[mask]
-        sub_pred = f_pred[mask]
-        m = _feasibility_metrics_subset(sub_label, sub_pred, threshold)
-        t_mean = float(f_time[mask].mean())
-        per_tbin.append({
-            "name": name,
-            "lo": lo,
-            "hi": hi,
-            "natural": m,
-            "t_mean": t_mean,
-            "n": n,
-            "label": sub_label,
-            "pred": sub_pred,
-        })
-        print(
-            f"[feasibility][t:{name}({lo}-{hi})] n={n} {_fmt_metrics_msg(m)}, "
-            f"feasibility_time={t_mean*1000:.6f}ms"
-        )
-
-    # Matched metrics across t-bins (target = overall pooled prevalence)
-    tbin_target_p: Optional[float] = metrics["prevalence"] if per_tbin else None
-    for b in per_tbin:
-        b["target_prevalence"] = tbin_target_p
-        b["matched"] = None
-        if tbin_target_p is None:
-            continue
-        try:
-            b["matched"] = _feasibility_metrics_matched(
-                b["label"], b["pred"], threshold, tbin_target_p, n_seeds=10,
-            )
-            print(
-                f"[feasibility][t:{b['name']}({b['lo']}-{b['hi']})] matched "
-                f"(target_p={tbin_target_p:.6f}): {_fmt_matched_msg(b['matched'])}"
-            )
-        except ValueError as e:
-            print(f"[WARN] matched skipped for t_bin={b['name']}: {e}")
-
-    if no_save:
-        return
-
-    # Overall CSV: single pooled row. Per-cat / per-tbin matched F1 spread
-    # (mean, std) is appended so cross-axis variability is visible alongside
-    # the pooled metrics. Spread cells are blank if matching failed everywhere.
-    cat_f1_mean, cat_f1_std = _across_axis_f1_matched_stats(per_cat)
-    tbin_f1_mean, tbin_f1_std = _across_axis_f1_matched_stats(per_tbin)
-    csv_path = Path("logs") / "feasibility_metrics.csv"
-    write_header = not csv_path.exists() or csv_path.stat().st_size == 0
-    with csv_path.open("a", encoding="utf-8", newline="") as f:
-        writer = csv.writer(f)
-        if write_header:
-            writer.writerow(["run_id", "obstruction_root", "method",
-                             *_METRIC_KEYS, "avg_feasibility_time",
-                             *_F1_SPREAD_COLS])
-        writer.writerow([
-            run_id, obstruction_root, method_str,
-            *_metric_row_values(metrics), f"{f_time.mean():.6f}",
-            _fmt_optional(cat_f1_mean), _fmt_optional(cat_f1_std),
-            _fmt_optional(tbin_f1_mean), _fmt_optional(tbin_f1_std),
-        ])
-    print(f"[INFO] Saved feasibility metrics CSV to {csv_path}")
-
-    per_xx_dir = log_dir if log_dir is not None else Path("logs")
-
-    # Per-category CSV
-    per_cat_csv = per_xx_dir / "feasibility_per_category_metrics.csv"
-    write_header = not per_cat_csv.exists() or per_cat_csv.stat().st_size == 0
-    with per_cat_csv.open("a", encoding="utf-8", newline="") as f:
-        writer = csv.writer(f)
-        if write_header:
-            writer.writerow(["run_id", "obstruction_root", "method", "category", "n",
-                             *_METRIC_KEYS, "avg_feasibility_time",
-                             *_matched_csv_header_cols()])
-        for b in per_cat:
-            writer.writerow([
-                run_id, obstruction_root, method_str, b["name"], b["n"],
-                *_metric_row_values(b["natural"]), f"{b['t_mean']:.6f}",
-                *_matched_csv_row_values(b["target_prevalence"], b["matched"]),
-            ])
-        # 'total' row: natural metrics on the full pooled data (matched cols blank)
-        writer.writerow([
-            run_id, obstruction_root, method_str, "total", f_label.shape[0],
-            *_metric_row_values(metrics), f"{f_time.mean():.6f}",
-            *_matched_csv_row_values(None, None),
-        ])
-    print(f"[INFO] Saved per-category feasibility metrics CSV to {per_cat_csv}")
-
-    # Per-t-bin CSV
-    per_tbin_csv = per_xx_dir / "feasibility_per_t_bin_metrics.csv"
-    write_header = not per_tbin_csv.exists() or per_tbin_csv.stat().st_size == 0
-    with per_tbin_csv.open("a", encoding="utf-8", newline="") as f:
-        writer = csv.writer(f)
-        if write_header:
-            writer.writerow(["run_id", "obstruction_root", "method", "t_bin", "t_lo", "t_hi", "n",
-                             *_METRIC_KEYS, "avg_feasibility_time",
-                             *_matched_csv_header_cols()])
-        for b in per_tbin:
-            writer.writerow([
-                run_id, obstruction_root, method_str, b["name"], b["lo"], b["hi"], b["n"],
-                *_metric_row_values(b["natural"]), f"{b['t_mean']:.6f}",
-                *_matched_csv_row_values(b["target_prevalence"], b["matched"]),
-            ])
-        # 'total' row: natural metrics on the full pooled data, t range = all bins
-        t_lo_all = t_bins[0][1] if t_bins else 0
-        t_hi_all = t_bins[-1][2] if t_bins else 0
-        writer.writerow([
-            run_id, obstruction_root, method_str, "total", t_lo_all, t_hi_all, f_label.shape[0],
-            *_metric_row_values(metrics), f"{f_time.mean():.6f}",
-            *_matched_csv_row_values(None, None),
-        ])
-    print(f"[INFO] Saved per-t-bin feasibility metrics CSV to {per_tbin_csv}")
-
-
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--obstruction_root", type=str,
-                        default="asset_release_v1.1/Obstruction_mini_test/benchmark_eval")
+                        default="asset_release_v1.1/Obstruction_mini_test",
+                        help="Obstruction dataset root (the folder holding config.yaml and "
+                             "the split folders); the scanned split is selected via --split.")
+    parser.add_argument("--split", type=str, default="benchmark_eval",
+                        help="Split folder under obstruction_root to evaluate "
+                             "(default: benchmark_eval).")
     parser.add_argument("--no-save", dest="no_save", action="store_true", default=False,
                         help="If set, skip creating log_dir, saving config.json, per-file h5 dumps, and metrics CSVs (still prints to stdout).")
     parser.add_argument("--t-ratio", dest="t_ratio", type=str, default="111",
@@ -1558,6 +953,10 @@ def main() -> None:
     parser.add_argument("--robot_geom", type=str, default="urdf", choices=["urdf", "pc"],
                         help="fcl only: define the robot collision model from URDF+FK (urdf, default) "
                              "or from per-row pc_robot ply via marching cubes (pc).")
+    parser.add_argument("--exclude-scene", dest="exclude_scene",
+                        action="store_true", default=False,
+                        help="Exclude the trailing scene-aggregate visibility element from "
+                             "per-visibility metrics; included by default.")
     parser.add_argument("--visualize", action="store_true", default=False)
     parser.add_argument("--robot_to_model_t", type=float, nargs=3, metavar=("X", "Y", "Z"),
                         default=None, help="robot_to_model translation (x y z) for cbn/scn. "
@@ -1573,34 +972,68 @@ def main() -> None:
 
     run_id = datetime.now().strftime("%Y%m%d_%H%M%S") + f"_{method_str}"
     log_dir: Optional[Path] = None
+    pred_dir: Optional[Path] = None
     if not args.no_save:
         log_dir = Path("logs") / run_id
         log_dir.mkdir(parents=True, exist_ok=True)
+        # Pred h5 dumps mirror the input tree wrapped in <split>/
+        # (same layout as VORM's test.py outputs).
+        pred_dir = log_dir / args.split
+
+    # Scan <obstruction_root>/<split>; args.obstruction_root is the dataset root
+    # holding config.yaml (build_* look it up at scan_root.parent). A root that
+    # already points at the split folder is accepted with a warning.
+    root_path = Path(args.obstruction_root)
+    if (root_path / args.split).is_dir():
+        scan_root = str(root_path / args.split)
+    elif root_path.name == args.split and root_path.is_dir():
+        print(f"[WARN] obstruction_root already points at '{args.split}'; scanning it "
+              f"directly. Pass the dataset root and select the split via --split.")
+        scan_root = str(root_path)
+    else:
+        raise FileNotFoundError(
+            f"Split folder not found: {root_path / args.split} "
+            f"(--obstruction_root must be the dataset root; choose the split via --split)")
 
     c_result: Optional[ArrayTriple] = None
     resolved_robot_to_model_t: Optional[Tuple[float, float, float]] = None
 
+    build_wall_start = time()
     if args.method == "fcl":
         c_result, f_result = build_fcl_arrays(
-            args.obstruction_root, args.pitch, log_dir,
+            scan_root, args.pitch, pred_dir,
             visualize=args.visualize, robot_geom=args.robot_geom,
+            threshold=args.threshold,
         )
     elif args.method == "grn":
-        c_result, f_result = build_grn_arrays(args.obstruction_root, log_dir)
+        c_result, f_result = build_grn_arrays(scan_root, pred_dir)
     elif args.method == "cbn":
         if args.robot_to_model_t:
             kwargs = {"robot_to_model_t": tuple(args.robot_to_model_t)}  # manual
         else:
             kwargs = {"auto_fit": True}                                 # auto-fit from ply
-        f_result, resolved_robot_to_model_t = build_cbn_arrays(args.obstruction_root, log_dir, **kwargs)
+        f_result, resolved_robot_to_model_t = build_cbn_arrays(scan_root, pred_dir, **kwargs)
     elif args.method == "scn":
         if args.robot_to_model_t:
             kwargs = {"robot_to_model_t": tuple(args.robot_to_model_t)}  # manual
         else:
             kwargs = {"auto_fit": True}                                 # auto-fit from ply
-        f_result, resolved_robot_to_model_t = build_scn_arrays(args.obstruction_root, log_dir, **kwargs)
+        f_result, resolved_robot_to_model_t = build_scn_arrays(scan_root, pred_dir, **kwargs)
     else:
         raise ValueError(f"Unknown method: {args.method}")
+    build_wall_sec = time() - build_wall_start
+
+    # Wall-time averages for collision_metrics.csv. Prediction here is
+    # row-by-row (no batching), so wall_per_batch stays blank.
+    num_scenes = len(sorted(Path(scan_root).rglob("obstruction_data_t*.h5")))
+    num_rows = int(f_result[0].shape[0])
+    timing = {
+        "wall_per_scene": build_wall_sec / num_scenes if num_scenes else None,
+        "wall_per_batch": None,
+        "wall_per_row": build_wall_sec / num_rows if num_rows else None,
+    }
+    print(f"[INFO] build wall time: {build_wall_sec:.3f}s over {num_scenes} scenes / "
+          f"{num_rows} rows")
 
     # config.json is written after the build so it can record the resolved
     # robot_to_model translation actually used (auto-fit estimate or manual value).
@@ -1619,13 +1052,34 @@ def main() -> None:
             json.dump(config_record, f, indent=2, ensure_ascii=False)
         print(f"[INFO] Saved run config to {log_dir / 'config.json'}")
 
+        # timing.json lets pred_stat.py rebuild the wall_per_* columns when it
+        # is re-run on this log_dir later.
+        timing_record = {
+            "eval_total_time_sec": build_wall_sec,
+            "num_h5_files": num_scenes,
+            "num_chunks": None,
+            "num_rows": num_rows,
+            **timing,
+        }
+        with (log_dir / "timing.json").open("w", encoding="utf-8") as f:
+            json.dump(timing_record, f, indent=2, ensure_ascii=False)
+        print(f"[INFO] Saved wall timing to {log_dir / 'timing.json'}")
+
     total_tasks = int(f_result[4].max()) + 1
     t_bins = _parse_t_ratio(args.t_ratio, total_tasks)
     print(f"[INFO] t-bins (ratio={args.t_ratio}, total={total_tasks}): "
           + ", ".join(f"{n}:[{lo}-{hi}]" for n, lo, hi in t_bins))
     if c_result is not None:
-        compute_collision_metrics(c_result, run_id, args.obstruction_root, method_str, args.no_save, t_bins, args.threshold, log_dir)
+        compute_collision_metrics(c_result, run_id, args.obstruction_root, method_str, args.no_save, t_bins, args.threshold, log_dir,
+                                  timing=timing)
     compute_feasibility_metrics(f_result, run_id, args.obstruction_root, method_str, args.no_save, t_bins, args.threshold, log_dir)
+
+    # Per-visibility metrics from the just-written pred h5 dumps (they carry the
+    # `visibility` passthrough); skipped when nothing was saved.
+    if log_dir is not None:
+        compute_visibility_metrics(log_dir, run_id, args.obstruction_root, method_str,
+                                   args.no_save, args.threshold,
+                                   exclude_scene=args.exclude_scene)
 
 
 if __name__ == "__main__":
