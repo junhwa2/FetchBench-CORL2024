@@ -1,0 +1,27 @@
+{
+  "run_id": "20260918_185718_grn",
+  "timestamp": "2026-09-18T18:57:25",
+  "argv": [
+    "eval.py",
+    "--obstruction_root",
+    "asset_release_v1.4/Obstruction_260916_sam3d_eval",
+    "--method",
+    "grn"
+  ],
+  "args": {
+    "obstruction_root": "asset_release_v1.4/Obstruction_260916_sam3d_eval",
+    "split": "benchmark_eval",
+    "no_save": false,
+    "t_ratio": "111",
+    "threshold": 0.5,
+    "method": "grn",
+    "pitch": 0.015,
+    "sam3d_root": null,
+    "robot_geom": "urdf",
+    "exclude_scene": false,
+    "visualize": false,
+    "robot_to_model_t": null
+  },
+  "resolved_robot_to_model_t": null,
+  "resolved_sam3d_root": null
+}

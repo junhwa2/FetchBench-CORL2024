@@ -19,6 +19,8 @@ from .fetch.imit.fetch_ptd_imit_curobo_cgn import FetchPtdImitCuroboCGN
 # GO
 from .fetch.fetch_mesh_curobo_go import FetchMeshCuroboGO
 from .fetch.fetch_mesh_curobo_go_run import FetchMeshCuroboGORun
+from .fetch.fetch_mesh_curobo_go_run_lazy import FetchMeshCuroboGORunLazy
+from .fetch.fetch_mesh_curobo_go_run_target import FetchMeshCuroboGORunTarget
 
 # Cabinet
 from .fetch.fetch_ptd_cabinet import FetchPtdCabinet
@@ -43,7 +45,9 @@ isaacgym_task_map = {
     
     "FetchMeshCuroboGO": FetchMeshCuroboGO,
     "FetchMeshCuroboGORun": FetchMeshCuroboGORun,
-    
+    "FetchMeshCuroboGORunLazy": FetchMeshCuroboGORunLazy,
+    "FetchMeshCuroboGORunTarget": FetchMeshCuroboGORunTarget,
+
     "FetchPtdCabinet": FetchPtdCabinet,
     "FetchPtdCabinetCGNBeta": FetchPtdCabinetCGNBeta,
 }
@@ -74,7 +78,9 @@ try:
         
         "FetchMeshCuroboGO": FetchMeshCuroboGO,
         "FetchMeshCuroboGORun": FetchMeshCuroboGORun,
-        
+        "FetchMeshCuroboGORunLazy": FetchMeshCuroboGORunLazy,
+        "FetchMeshCuroboGORunTarget": FetchMeshCuroboGORunTarget,
+
         "FetchPtdCabinet": FetchPtdCabinet,
         "FetchPtdCabinetCGNBeta": FetchPtdCabinetCGNBeta,
     }
@@ -138,6 +144,8 @@ try:
         
         "FetchMeshCuroboGO": FetchMeshCuroboGO,
         "FetchMeshCuroboGORun": FetchMeshCuroboGORun,
+        "FetchMeshCuroboGORunLazy": FetchMeshCuroboGORunLazy,
+        "FetchMeshCuroboGORunTarget": FetchMeshCuroboGORunTarget,
     }
 
 except Exception as e:    # 모든 예외의 에러 메시지를 출력할 때는 Exception을 사용

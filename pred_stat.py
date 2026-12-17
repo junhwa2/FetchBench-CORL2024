@@ -10,6 +10,11 @@ Used two ways:
 Overall CSVs append to logs/{collision,feasibility}_metrics.csv; the
 per-category / per-t-bin / per-visibility CSVs are written next to the pred
 h5 files themselves.
+
+Collision CSVs (overall / per-category / per-t-bin) carry a `map` column after
+`ap`: mean per-grasp AP over each grasp's real object columns (padding
+excluded). Do not append post-change runs to CSV files created before the
+`map` column existed — the columns would misalign.
 """
 import argparse
 import csv
@@ -33,9 +38,10 @@ from torchmetrics.classification import (
     MultilabelRecall,
 )
 
-# Result type alias: (label, pred, time, category, t_idx)
+# Result type alias: (label, pred, time, category, t_idx, n_cols)
 # category: per-row str array; t_idx: per-row int array (parsed from filename obstruction_data_t<N>.h5)
-ArrayTriple = Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+# n_cols: per-row original column count before pad_and_concat zero-padding
+ArrayTriple = Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
 
 _T_RE = re.compile(r"_t(\d+)(?:_pred)?\.(?:h5|pt)$")
 
@@ -81,6 +87,9 @@ def pad_and_concat(
     all_categories: List[np.ndarray],
     all_t_idx: List[np.ndarray],
 ) -> ArrayTriple:
+    # per-row original width, recorded before zero-padding so row-level metrics
+    # (per-grasp mAP) can exclude the padded columns
+    all_n_cols = [np.full(x.shape[0], x.shape[1], dtype=np.int32) for x in all_labels]
     max_cols = max(x.shape[1] for x in all_labels)
     for i in range(len(all_labels)):
         if all_labels[i].shape[1] < max_cols:
@@ -97,6 +106,7 @@ def pad_and_concat(
         np.concatenate(all_times),
         np.concatenate(all_categories),
         np.concatenate(all_t_idx),
+        np.concatenate(all_n_cols),
     )
 
 
@@ -105,21 +115,57 @@ def pad_and_concat(
 _METRIC_KEYS: List[str] = [
     "prevalence", "precision", "recall", "f1", "ap",
 ]
+# collision adds `map`: mean per-grasp AP over each grasp's real object columns
+# (query = grasp, items = objects; padding excluded). Feasibility has a single
+# column per grasp, so per-grasp AP is undefined there and the key is omitted.
+_C_METRIC_KEYS: List[str] = _METRIC_KEYS + ["map"]
 
 
-def _fmt_metrics_msg(m: Dict[str, float]) -> str:
+def _fmt_metrics_msg(m: Dict[str, float], keys: List[str] = _METRIC_KEYS) -> str:
     parts = []
-    for k in _METRIC_KEYS:
+    for k in keys:
         v = m[k]
         parts.append(f"{k}={v}" if isinstance(v, int) else f"{k}={v:.6f}")
     return ", ".join(parts)
 
 
-def _metric_row_values(m: Dict[str, float]) -> List:
-    return [m[k] if isinstance(m[k], int) else f"{m[k]:.6f}" for k in _METRIC_KEYS]
+def _metric_row_values(m: Dict[str, float], keys: List[str] = _METRIC_KEYS) -> List:
+    return [m[k] if isinstance(m[k], int) else f"{m[k]:.6f}" for k in keys]
 
 
-def _collision_metrics_subset(c_label: np.ndarray, c_pred: np.ndarray, threshold: float) -> Dict[str, float]:
+def _pergrasp_map(c_label: np.ndarray, c_pred: np.ndarray, n_cols: np.ndarray) -> float:
+    """Mean per-grasp AP: for each grasp row, rank its real object columns
+    (row[:n_cols], padding excluded) by score and compute AP; average over rows
+    with >= 1 positive (all-positive rows contribute AP=1).
+
+    AP follows the sklearn/torchmetrics definition: PR points at unique score
+    thresholds (ties grouped), AP = sum over threshold groups of
+    (recall increment) * precision."""
+    vals: List[float] = []
+    for i in range(c_label.shape[0]):
+        n = int(n_cols[i])
+        y = c_label[i, :n].astype(np.int64)
+        pos = int(y.sum())
+        if pos == 0:
+            continue
+        if pos == n:
+            vals.append(1.0)
+            continue
+        s = c_pred[i, :n].astype(np.float64)
+        order = np.argsort(-s, kind="stable")
+        y_sorted = y[order]
+        s_sorted = s[order]
+        tp_cum = np.cumsum(y_sorted)
+        # last index of each tie group = one PR point per unique threshold
+        distinct = np.r_[np.nonzero(np.diff(s_sorted))[0], n - 1]
+        precision = tp_cum[distinct] / (distinct + 1)
+        recall = tp_cum[distinct] / pos
+        vals.append(float(np.sum(np.diff(np.r_[0.0, recall]) * precision)))
+    return float(np.mean(vals)) if vals else float("nan")
+
+
+def _collision_metrics_subset(c_label: np.ndarray, c_pred: np.ndarray, threshold: float,
+                              n_cols: Optional[np.ndarray] = None) -> Dict[str, float]:
     num_labels = c_label.shape[1]
     target = torch.from_numpy(c_label.astype(np.int64))
     pred_float = torch.from_numpy(c_pred.astype(np.float32))
@@ -135,6 +181,8 @@ def _collision_metrics_subset(c_label: np.ndarray, c_pred: np.ndarray, threshold
         "n_positive":  int(target.sum().item()),
         "n_total":     int(target.numel()),
     }
+    if n_cols is not None:
+        metrics["map"] = _pergrasp_map(c_label, c_pred, n_cols)
     return metrics
 
 
@@ -298,11 +346,11 @@ def compute_collision_metrics(
     log_dir: Optional[Path] = None,
     timing: Optional[Dict[str, Optional[float]]] = None,
 ) -> None:
-    c_label, c_pred, c_time, c_cat, c_tidx = c_result
+    c_label, c_pred, c_time, c_cat, c_tidx, c_ncols = c_result
 
-    metrics = _collision_metrics_subset(c_label, c_pred, threshold)
+    metrics = _collision_metrics_subset(c_label, c_pred, threshold, n_cols=c_ncols)
     print(
-        f"[collision][overall] n={metrics['n_total']} {_fmt_metrics_msg(metrics)}, "
+        f"[collision][overall] n={metrics['n_total']} {_fmt_metrics_msg(metrics, _C_METRIC_KEYS)}, "
         f"collision_time={c_time.mean()*1000:.6f}ms"
     )
 
@@ -312,7 +360,7 @@ def compute_collision_metrics(
         mask = c_cat == cat
         sub_label = c_label[mask]
         sub_pred = c_pred[mask]
-        m = _collision_metrics_subset(sub_label, sub_pred, threshold)
+        m = _collision_metrics_subset(sub_label, sub_pred, threshold, n_cols=c_ncols[mask])
         t_mean = float(c_time[mask].mean())
         per_cat.append({
             "name": cat,
@@ -323,7 +371,7 @@ def compute_collision_metrics(
             "pred": sub_pred,
         })
         print(
-            f"[collision][{cat}] n={int(mask.sum())} {_fmt_metrics_msg(m)}, "
+            f"[collision][{cat}] n={int(mask.sum())} {_fmt_metrics_msg(m, _C_METRIC_KEYS)}, "
             f"collision_time={t_mean*1000:.6f}ms"
         )
 
@@ -355,7 +403,7 @@ def compute_collision_metrics(
             continue
         sub_label = c_label[mask]
         sub_pred = c_pred[mask]
-        m = _collision_metrics_subset(sub_label, sub_pred, threshold)
+        m = _collision_metrics_subset(sub_label, sub_pred, threshold, n_cols=c_ncols[mask])
         t_mean = float(c_time[mask].mean())
         per_tbin.append({
             "name": name,
@@ -368,7 +416,7 @@ def compute_collision_metrics(
             "pred": sub_pred,
         })
         print(
-            f"[collision][t:{name}({lo}-{hi})] n={n} {_fmt_metrics_msg(m)}, "
+            f"[collision][t:{name}({lo}-{hi})] n={n} {_fmt_metrics_msg(m, _C_METRIC_KEYS)}, "
             f"collision_time={t_mean*1000:.6f}ms"
         )
 
@@ -402,10 +450,10 @@ def compute_collision_metrics(
         writer = csv.writer(f)
         if write_header:
             writer.writerow(["run_id", "obstruction_root", "method", "n",
-                             *_METRIC_KEYS, *_TIMING_COLS])
+                             *_C_METRIC_KEYS, *_TIMING_COLS])
         writer.writerow([
             run_id, obstruction_root, method_str, metrics["n_total"],
-            *_metric_row_values(metrics), *_timing_row_values(timing),
+            *_metric_row_values(metrics, _C_METRIC_KEYS), *_timing_row_values(timing),
         ])
     print(f"[INFO] Saved collision metrics CSV to {csv_path}")
 
@@ -418,18 +466,18 @@ def compute_collision_metrics(
         writer = csv.writer(f)
         if write_header:
             writer.writerow(["run_id", "obstruction_root", "method", "category", "n",
-                             *_METRIC_KEYS,
+                             *_C_METRIC_KEYS,
                              *_matched_csv_header_cols()])
         for b in per_cat:
             writer.writerow([
                 run_id, obstruction_root, method_str, b["name"], b["n"],
-                *_metric_row_values(b["natural"]),
+                *_metric_row_values(b["natural"], _C_METRIC_KEYS),
                 *_matched_csv_row_values(b["target_prevalence"], b["matched"]),
             ])
         # 'total' row: natural metrics on the full pooled data (matched cols blank)
         writer.writerow([
             run_id, obstruction_root, method_str, "total", c_label.shape[0],
-            *_metric_row_values(metrics),
+            *_metric_row_values(metrics, _C_METRIC_KEYS),
             *_matched_csv_row_values(None, None),
         ])
     print(f"[INFO] Saved per-category collision metrics CSV to {per_cat_csv}")
@@ -441,12 +489,12 @@ def compute_collision_metrics(
         writer = csv.writer(f)
         if write_header:
             writer.writerow(["run_id", "obstruction_root", "method", "t_bin", "t_lo", "t_hi", "n",
-                             *_METRIC_KEYS,
+                             *_C_METRIC_KEYS,
                              *_matched_csv_header_cols()])
         for b in per_tbin:
             writer.writerow([
                 run_id, obstruction_root, method_str, b["name"], b["lo"], b["hi"], b["n"],
-                *_metric_row_values(b["natural"]),
+                *_metric_row_values(b["natural"], _C_METRIC_KEYS),
                 *_matched_csv_row_values(b["target_prevalence"], b["matched"]),
             ])
         # 'total' row: natural metrics on the full pooled data, t range = all bins
@@ -454,7 +502,7 @@ def compute_collision_metrics(
         t_hi_all = t_bins[-1][2] if t_bins else 0
         writer.writerow([
             run_id, obstruction_root, method_str, "total", t_lo_all, t_hi_all, c_label.shape[0],
-            *_metric_row_values(metrics),
+            *_metric_row_values(metrics, _C_METRIC_KEYS),
             *_matched_csv_row_values(None, None),
         ])
     print(f"[INFO] Saved per-t-bin collision metrics CSV to {per_tbin_csv}")
@@ -486,7 +534,7 @@ def compute_feasibility_metrics(
     threshold: float,
     log_dir: Optional[Path] = None,
 ) -> None:
-    f_label, f_pred, f_time, f_cat, f_tidx = f_result
+    f_label, f_pred, f_time, f_cat, f_tidx = f_result[:5]  # n_cols (6th) unused: single column
 
     metrics = _feasibility_metrics_subset(f_label, f_pred, threshold)
     print(

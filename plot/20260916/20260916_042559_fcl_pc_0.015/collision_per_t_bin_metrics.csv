@@ -1,0 +1,5 @@
+run_id,obstruction_root,method,t_bin,t_lo,t_hi,n,prevalence,precision,recall,f1,ap,target_prevalence,precision_matched,recall_matched,f1_matched,f1_matched_std
+20260916_042559_fcl_pc_0.015,asset_release_v1.4/Obstruction_260915_sam3d_test,fcl_pc_0.015,low,0,19,1581,0.131063,0.785964,0.913132,0.844789,0.729074,0.173923,0.837575,0.913132,0.873721,0.001502
+20260916_042559_fcl_pc_0.015,asset_release_v1.4/Obstruction_260915_sam3d_test,fcl_pc_0.015,mid,20,39,2721,0.170777,0.804720,0.884472,0.842713,0.731481,0.173923,0.808243,0.884472,0.844641,0.000238
+20260916_042559_fcl_pc_0.015,asset_release_v1.4/Obstruction_260915_sam3d_test,fcl_pc_0.015,high,40,59,3142,0.198214,0.805402,0.874419,0.838493,0.729151,0.173923,0.779136,0.875094,0.824332,0.000863
+20260916_042559_fcl_pc_0.015,asset_release_v1.4/Obstruction_260915_sam3d_test,fcl_pc_0.015,total,0,59,7444,0.173923,0.801880,0.884223,0.841041,0.729177,,,,,

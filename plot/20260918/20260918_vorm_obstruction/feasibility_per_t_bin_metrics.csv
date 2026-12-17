@@ -1,0 +1,5 @@
+run_id,obstruction_root,method,t_bin,t_lo,t_hi,n,prevalence,precision,recall,f1,ap,target_prevalence,precision_matched,recall_matched,f1_matched,f1_matched_std
+20260918_162402_stat_vorm,/home/jo/HJ/FetchBench-CORL2024/logs/20260918_vorm_obstruction,vorm,low,0,19,31368,0.321155,0.926117,0.981735,0.953115,0.988693,0.237410,0.891896,0.981973,0.934769,0.000377
+20260918_162402_stat_vorm,/home/jo/HJ/FetchBench-CORL2024/logs/20260918_vorm_obstruction,vorm,mid,20,39,50999,0.235632,0.906482,0.975202,0.939587,0.985962,0.237410,0.907345,0.975202,0.940051,0.000111
+20260918_162402_stat_vorm,/home/jo/HJ/FetchBench-CORL2024/logs/20260918_vorm_obstruction,vorm,high,40,59,57728,0.193476,0.900835,0.966246,0.932395,0.980605,0.237410,0.921418,0.966246,0.943299,0.000660
+20260918_162402_stat_vorm,/home/jo/HJ/FetchBench-CORL2024/logs/20260918_vorm_obstruction,vorm,total,0,59,140095,0.237410,0.910473,0.974173,0.941247,0.985195,,,,,

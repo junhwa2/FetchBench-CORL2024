@@ -1,0 +1,31 @@
+{
+  "run_id": "20261125_180910_grn",
+  "timestamp": "2026-11-25T18:09:16",
+  "argv": [
+    "eval.py",
+    "--obstruction_root",
+    "/home/jo/HJ/FetchBench-CORL2024/asset_release_v1.5/Obstruction_261111_60_111",
+    "--split",
+    "benchmark_eval",
+    "--method",
+    "grn",
+    "--threshold",
+    "0.5"
+  ],
+  "args": {
+    "obstruction_root": "/home/jo/HJ/FetchBench-CORL2024/asset_release_v1.5/Obstruction_261111_60_111",
+    "split": "benchmark_eval",
+    "no_save": false,
+    "t_ratio": "111",
+    "threshold": 0.5,
+    "method": "grn",
+    "pitch": 0.015,
+    "sam3d_root": null,
+    "robot_geom": "urdf",
+    "exclude_scene": false,
+    "visualize": false,
+    "robot_to_model_t": null
+  },
+  "resolved_robot_to_model_t": null,
+  "resolved_sam3d_root": null
+}

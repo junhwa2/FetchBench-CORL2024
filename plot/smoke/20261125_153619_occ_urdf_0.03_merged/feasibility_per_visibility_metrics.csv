@@ -1,0 +1,4 @@
+run_id,obstruction_root,method,vis_scope,vis_bin,vis_lo,vis_hi,n,prevalence,precision,recall,f1,ap,target_prevalence,precision_matched,recall_matched,f1_matched,f1_matched_std
+20261125_153656_stat_occ_urdf_0.03,/home/jo/HJ/FetchBench-CORL2024/logs/20261125_153619_occ_urdf_0.03_merged,occ_urdf_0.03,obj+scene,Q3,0.50,0.75,4197,0.406957,0.943452,0.185597,0.310176,0.506529,0.438198,0.951677,0.185597,0.310617,0.000173
+20261125_153656_stat_occ_urdf_0.03,/home/jo/HJ/FetchBench-CORL2024/logs/20261125_153619_occ_urdf_0.03_merged,occ_urdf_0.03,obj+scene,Q4,0.75,1.00,4039,0.470661,0.993485,0.160442,0.276268,0.554544,0.438198,0.992526,0.159293,0.274513,0.004751
+20261125_153656_stat_occ_urdf_0.03,/home/jo/HJ/FetchBench-CORL2024/logs/20261125_153619_occ_urdf_0.03_merged,occ_urdf_0.03,obj+scene,total,0.00,1.00,8236,0.438198,0.967341,0.172347,0.292568,0.529394,,,,,

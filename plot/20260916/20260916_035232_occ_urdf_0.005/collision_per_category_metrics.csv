@@ -1,0 +1,3 @@
+run_id,obstruction_root,method,category,n,prevalence,precision,recall,f1,ap,target_prevalence,precision_matched,recall_matched,f1_matched,f1_matched_std
+20260916_035232_occ_urdf_0.005,asset_release_v1.4/Obstruction_260915_sam3d_test,occ_urdf_0.005,LayerShelf,7444,0.173923,0.971975,0.812106,0.884878,0.822026,0.173923,0.971975,0.812106,0.884878,0.000000
+20260916_035232_occ_urdf_0.005,asset_release_v1.4/Obstruction_260915_sam3d_test,occ_urdf_0.005,total,7444,0.173923,0.971975,0.812106,0.884878,0.822026,,,,,

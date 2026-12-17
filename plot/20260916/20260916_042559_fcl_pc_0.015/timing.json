@@ -1,0 +1,10 @@
+{
+  "eval_total_time_sec": 204.06835889816284,
+  "offline_recon_time_sec": null,
+  "num_h5_files": 60,
+  "num_chunks": null,
+  "num_rows": 7444,
+  "wall_per_scene": 3.4011393149693805,
+  "wall_per_batch": null,
+  "wall_per_row": 0.027413804258216396
+}

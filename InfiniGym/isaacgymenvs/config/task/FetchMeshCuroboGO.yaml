@@ -31,8 +31,8 @@ env:
   ## copied from FetchPointCloudBase.yaml ##
   cam:
     num_cam: 1
-    width: 640
-    height: 480
+    width: 2560   # high-res for sam3d dump (obj crop detail); pc path uses pc_downscale
+    height: 1920
     hov: 70
     depth_min: 0.15
     depth_max: 2.5
@@ -116,10 +116,30 @@ obs_data_gen:
   # Per-object visibility (occlusion ratio) via remote-stage solo captures
   save_visibility: True                      # compute per-object visibility and save it (console + h5 + debug seg PNGs)
   save_gripper: True                         # also save gripper-only PLYs (fixed GRIPPER_PLY_SAMPLE spec) + h5 pc_gripper paths
+  save_sam3d: True                           # save per-camera RGB/mask PNGs + sam3d/cam_data_t{i}.h5 (raw depth + pointcloud conversion params)
 
-  pc_new_id_method: 'valid' # options are {'all', 'valid'} 
+  pc_new_id_method: 'valid' # options are {'all', 'valid'}
   pc_bound_option: 'panda_w_gripper_sphere' # options are {'panda_cube', 'panda_sphere', 'panda_w_gripper_cube', 'panda_w_gripper_sphere'}
   pc_voxel_size: 0.015 # downample voxel size
+  pc_downscale: 4 # pixel stride for pc backprojection; 2560x1920 / 4 = 640x480-equivalent grid (keeps ply density independent of cam resolution)
+
+  # Which data camera(s) feed pc_cam_t{t}.ply: 'all' = merge every data cam (legacy),
+  # 'random' = pick one of cam 0..num_cam-1 per task, or an int = that cam fixed.
+  # The choice is recorded in obstruction h5 (`pc_cam_idx`, -1 = all) and sam3d meta.
+  pc_cam_select: 'all'
+  pc_cam_select_seed: 42 # per-task RNG stream seed (only used when pc_cam_select == 'random')
+
+  # Wrist camera-mount box attached to panda_hand (same spec as vorm_pipeline
+  # perception.robot_cam_box). When active for a task, the box is appended to the
+  # robot/gripper PLY sampling meshes AND to the pykin collision manager used for
+  # the GT collision check. Recorded in obstruction h5 (`cam_box`).
+  cam_box:
+    mode: 'off'   # 'off' | 'on' | 'random' (per-task Bernoulli(prob))
+    prob: 0.5     # P(box on) when mode == 'random'
+    seed: 123     # per-task RNG stream seed (only used when mode == 'random')
+    link: 'panda_hand'
+    xyz: [0.0425, 0.0, 0.035]  # box center in link frame [m]
+    size: [0.045, 0.13, 0.05]  # box extents (x, y, z) [m], axis-aligned to link frame
 
   robot_collision_model:
     robot_path: "assets/urdf/franka_description/robots/franka_r3_cvx_pykin.urdf"

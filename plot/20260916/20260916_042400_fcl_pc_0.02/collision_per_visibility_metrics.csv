@@ -1,0 +1,6 @@
+run_id,obstruction_root,method,vis_scope,vis_bin,vis_lo,vis_hi,n,prevalence,precision,recall,f1,ap,target_prevalence,precision_matched,recall_matched,f1_matched,f1_matched_std
+20260916_042400_fcl_pc_0.02,asset_release_v1.4/Obstruction_260915_sam3d_test,fcl_pc_0.02,obj+scene,Q1,0.00,0.25,15804,0.163060,0.660428,0.670935,0.665640,0.496762,0.286511,0.799147,0.670935,0.729447,0.001493
+20260916_042400_fcl_pc_0.02,asset_release_v1.4/Obstruction_260915_sam3d_test,fcl_pc_0.02,obj+scene,Q2,0.25,0.50,21406,0.213211,0.660092,0.850570,0.743322,0.593314,0.286511,0.743646,0.850570,0.793519,0.001613
+20260916_042400_fcl_pc_0.02,asset_release_v1.4/Obstruction_260915_sam3d_test,fcl_pc_0.02,obj+scene,Q3,0.50,0.75,18089,0.259550,0.686101,0.874760,0.769029,0.632680,0.286511,0.714276,0.874760,0.786413,0.000815
+20260916_042400_fcl_pc_0.02,asset_release_v1.4/Obstruction_260915_sam3d_test,fcl_pc_0.02,obj+scene,Q4,0.75,1.00,30558,0.417665,0.776740,0.983781,0.868086,0.770916,0.286511,0.660751,0.983655,0.790499,0.000273
+20260916_042400_fcl_pc_0.02,asset_release_v1.4/Obstruction_260915_sam3d_test,fcl_pc_0.02,obj+scene,total,0.00,1.00,85857,0.286511,0.726721,0.905484,0.806313,0.685114,,,,,

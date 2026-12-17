@@ -1,0 +1,5 @@
+run_id,obstruction_root,method,vis_scope,vis_bin,vis_lo,vis_hi,n,prevalence,precision,recall,f1,ap,target_prevalence,precision_matched,recall_matched,f1_matched,f1_matched_std
+20260916_035017_occ_urdf_0.02,asset_release_v1.4/Obstruction_260915_sam3d_test,occ_urdf_0.02,obj+scene,Q2,0.25,0.50,884,0.046380,0.700000,0.170732,0.274510,0.157974,0.056018,0.761111,0.170732,0.278422,0.005118
+20260916_035017_occ_urdf_0.02,asset_release_v1.4/Obstruction_260915_sam3d_test,occ_urdf_0.02,obj+scene,Q3,0.50,0.75,6131,0.053825,0.863014,0.190909,0.312655,0.208306,0.056018,0.867808,0.190909,0.312966,0.000381
+20260916_035017_occ_urdf_0.02,asset_release_v1.4/Obstruction_260915_sam3d_test,occ_urdf_0.02,obj+scene,Q4,0.75,1.00,429,0.107226,1.000000,0.217391,0.357143,0.301307,0.056018,1.000000,0.217391,0.354199,0.069724
+20260916_035017_occ_urdf_0.02,asset_release_v1.4/Obstruction_260915_sam3d_test,occ_urdf_0.02,obj+scene,total,0.00,1.00,7444,0.056018,0.860215,0.191847,0.313726,0.210301,,,,,

@@ -1,0 +1,13 @@
+# GORun GT-mode target selection only (isaacgymenvs/tasks/fetch/fetch_mesh_curobo_go_run_target.py, 2026-12-02).
+# Everything inherits FetchMeshCuroboGORun.yaml (same planner settings as the May-2026 eval target runs:
+# pred_folder null, plan_time_limit 2.0, use_full_obs True, target_tiebreak_order [avg_min_grasps, volume]).
+# Set solution.obs_folder to the split's GO folder, e.g. Obstruction_261111_60_111/benchmark_train.
+defaults:
+    - FetchMeshCuroboGORun
+    - _self_
+
+name: FetchMeshCuroboGORunTarget
+prefix: Target
+
+solution:
+  target_overwrite: False     # True: re-select even when planner_chosen_mask[t] is already set

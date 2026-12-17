@@ -1,0 +1,353 @@
+# Lazy in-sim singulation search (fetch_mesh_curobo_go_run_lazy.py).
+# Everything outside `solution.search` mirrors FetchMeshCuroboGORun.yaml so the
+# execution stages (cuRobo params, grasp/retract/attach behaviour, success
+# thresholds) are identical to the GORun runs.
+name: FetchMeshCuroboGORunLazy
+prefix: Debug
+
+defaults:
+    - FetchBase
+    - _self_
+
+
+viewer:
+  camPos: [-2.0, 1.5, 2.5]
+  camTar: [0, 0, 0.7]
+  enable: True
+
+
+env:
+  numEnvs: 1
+  numTasks: null
+  enableDebugVis: False
+
+  aggregateMode: 0
+  aggregateBody: 30
+  aggregateShape: 1000
+
+  armControlType: joint  # options are {joint, osc}
+  gripperControlType: velocity
+
+  # camera sensors feed the scene point cloud (fcl / vorm backends)
+  enableCameraSensors: True
+  # Same data camera as the GO run that produced the VORM training data
+  # (Obstruction_260908_60_111/config.yaml): one 640x480 cam, pc_downscale 1.
+  cam:
+    num_cam: 1
+    width: 640
+    height: 480
+    hov: 70
+    depth_min: 0.15
+    depth_max: 2.5
+
+  preserve_obj_material: True
+
+solution:
+  cuRobo:
+    ik_rot_th: 0.02
+    ik_pos_th: 0.002
+    ik_num_seed: 64 #32
+    trjopt_num_seed: 8 #16
+    graph_num_seed: 4
+    collision_activation_dist: 0.025
+    motion_interpolation_dt: 0.01
+    motion_interpolation_steps: 5000
+    motion_gen_timeout: 30 #60
+    motion_gen_max_attempts: 100
+    motion_trajopt_steps: 30 #40
+
+    velocity_scale: 0.1
+    acceleration_scale: 0.1
+
+    # Graph search ON for both plan_check and execution (same setting as the
+    # May GORun runs); the verified plan and the executed plan use the same planner.
+    enable_graph: True
+    enable_opt: True
+
+    attach_object_z_offset: 0.0025
+    surface_sphere_radius: 0.0005
+    sphere_approx_method: 0  # 0: sample_surface 1: voxel_volume_sample_surface
+    # O-1 (2026-11-14): attached-object sphere budget handed to cuRobo
+    # (franka_r3.yml extra_collision_spheres). null -> the yml value (400).
+    attached_object_spheres: null
+
+  grasp_label:
+    gripper_type: cvx
+    use_flex_label: False
+    use_isaac_force_label: True
+    use_isaac_success_label: False
+
+  init_steps: 60 #20
+  eval_steps: 60
+  gripper_steps: 45 #90
+
+  max_grasp_pose: 200
+  move_offset_method: cartesian_linear
+  video_freq: 8
+
+  direct_grasp: True #False
+  pre_grasp_offset: 0.02 # 0.04
+  retract_offset: 0.01 # 0.02
+  grasp_overshoot_ratio: 1.05
+  disable_grasp_obj_ik_collision: True #False
+  disable_grasp_obj_motion_gen: True #False
+  attach_goal_obj: True
+
+  # O-2 (2026-11-14): number of carry goals for plan_check AND execution.
+  # 2 == the legacy fixed drop poses; up to 6, all behind the robot base
+  # (x <= -0.2 in the robot frame) so a released object never lands on the scene.
+  free_space_goals: 2
+
+  # Sticky gripper (2026-11-14, FetchMeshCuroboGORunLazy._execute_plan_step_sticky):
+  # the fingers are never closed; after the reach the object is pinned to the
+  # hand (root state follows the hand) when the actual hand->object pose matches
+  # a planned grasp. Two geometric checks replace the physical grasp:
+  #   geom_filter  (sampling) material between the open fingers at the TCP
+  #   attach_*_tol (arrival)  |actual - planned| hand->object pose; otherwise the
+  #                           executed grasp is dropped and the step re-planned
+  #                           from the CURRENT object pose (max_attach_retry).
+  sticky:
+    enable: False
+    geom_filter: True
+    tcp_offsets: [0.090, 0.1034]   # along hand z from panda_hand (m)
+    finger_reach: 0.04             # half of the 8 cm opening (m)
+    attach_pos_tol: 0.015          # m
+    attach_rot_tol_deg: 15.0
+    max_attach_retry: 2
+    release_settle_steps: 30       # physics steps after dropping an intermediate object
+    # replay (2026-11-14): execute the plan_check (②) reach/carry trajectories of
+    # the verified plan instead of re-planning in ③. Check 2 still runs at the
+    # reach end (current object pose); on a mismatch, a missing trajectory or an
+    # unverified plan the step falls back to re-planning from the current state.
+    # Replay skips the 1 cm retract (the carry plan starts at the reach end).
+    replay: False
+
+  # Pre/post-grasp stages (2026-11-15, execution side; the KB side is search.stages).
+  #   pre:  ② plans the reach to the PRE-grasp pose (grasp shifted pre_offset back
+  #         along the hand z / approach axis) and ③ reaches it, then moves straight
+  #         in along hand z. The straight-in is checked in ② by a seeded IK
+  #         (joint distance <= ik_q_tol) and in ③ by the usual attach check.
+  #   post: after the attach ③ lifts post_offset straight up (world z) INSTEAD of
+  #         retract_offset, and ② plans the carry from that lifted pose (seeded IK),
+  #         so ② and ③ start the carry from the same configuration. Replay lifts
+  #         too; if the sim's joint state after the lift is > replay_carry_q_tol
+  #         (rad, L-inf) away from the stored carry start, the carry is re-planned;
+  #         smaller gaps are bridged by a short joint-space interpolation.
+  # Both offsets are shared with search.stages. Defaults (False) reproduce the
+  # 2026-11-14 runs exactly.
+  approach:
+    pre: False
+    pre_offset: 0.03
+    post: False
+    post_offset: 0.03
+    ik_q_tol: 0.6
+    replay_carry_q_tol: 0.6
+
+  num_step_repeat_per_plan_dt: 2 # usually motion_interpolation_dt / sim_dt
+  num_osc_repeat: 12
+  num_cartesian_steps: 5
+
+  # Plan visualization (GORun's kb_plan_vis_debug, drawn from the lazily
+  # expanded grasp rows): runs/<exp>/kb_vis/t<idx>.png. enable: False to skip.
+  # Legacy (May GORun runs) style: every plan object tinted with its step color
+  # (same palette as the AND-OR graph, target red), one representative grasp
+  # marker per step in that color, ghost robot at its initial pose.
+  kb_plan_vis:
+    enable: True
+    show_robot_table: True
+    fade_obstacles: True
+    gripper_tube_radius: 0.0035
+    num_target_grasps: 1
+    pad_target_grasps: False
+    robot_at_grasp: False
+    grasp_select_seed: 7
+    highlight_target_only: False
+    scene_free_target_grasps: False
+    sample_extra_target_grasps: False
+    extra_grasp_candidates: 200
+    robot_alpha: 90
+
+  # --- Singulation planner (shared with GORun) ---
+  # Backward-chaining time budget per task (seconds). Expansion (grasp
+  # sampling / IK / inference) and plan_check time are NOT counted.
+  plan_time_limit: 60.0
+  use_full_obs: True
+  target_tiebreak_order: ['avg_min_grasps', 'volume']
+  execute_dist_drift_tol: 0.3
+
+  # ======================= lazy in-sim search =======================
+  search:
+    # Obstruction backend used to build the KB: gt | fcl | grn | vorm
+    backend: gt
+    # search_only (2026-11-18): stop after the KB search (and plan_check when verify.mode
+    # != off); no execution. search_log/result.csv still get min_clear, plan, timings.
+    search_only: False
+    # self_col (2026-11-19): a backend prediction in a grasp's OWN target column.
+    #   ignore = original behaviour (never part of a clause; build_grasp_kb skips j == target)
+    #   drop   = treat the grasp like a scene-blocked one (dropped; ungraspable if none survive)
+    self_col: ignore
+    # 2D GT occlusion backend (2026-11-16, backend: occ2d): j obstructs o iff j hides o
+    # in the data camera(s); amodal = true mesh projected, visible = seg buffer.
+    occ2d:
+      min_ratio: 0.01        # hidden-area ratio above which j counts as an occluder
+      scene_mode: fcl        # fcl: scene column = GT robot-vs-scene label (as the 3D backends) | seg: occlusion by scene pixels
+      cams: all              # all | pc (pc_cam_idx) | <int>
+      combine: max           # over cameras: max (hidden in any view) | min (hidden in every view)
+      dump_masks: False      # runs/<exp>/lazy/occ2d_t*.png (seg | amodal | hidden-by) + .npz
+      edge_erode: 0          # px to erode the projected amodal mask (kills 1-px silhouette aliasing -> spurious mutual occlusion)
+    # Also compute GT labels (pykin FCL) for every expanded row, so the
+    # lazy h5 dump carries collision_label next to the prediction.
+    compute_gt_labels: True
+    # full_kb (2026-11-27, "original LOBS" ablation): expand EVERY candidate column
+    # (all K visible movable objects, sampling.max_grasp_pose_per_object grasps each)
+    # BEFORE the backward chaining, so the search runs on a complete GO-style KB
+    # instead of expanding objects on demand. Expansion time / counters flow into
+    # the same fields (expand_time, bc_sample/ik/infer_time). full_kb_chunk columns
+    # per backend call (caps the robot point-cloud payload per RPC). False = lazy.
+    full_kb: False
+    full_kb_chunk: 4
+    # Per-task wall-clock cap (seconds) for the search + verify loop
+    # (0 = no cap). Execution is not counted.
+    task_wall_limit: 300.0
+    # Write runs/<exp>/lazy/obstruction_data_t<idx>_pred.h5 (GO/pred layout).
+    dump_h5: True
+    # Run the cuRobo IK solvers + motion generator once at init so the first
+    # task's bc_ik_time / bc_mplan_time do not include kernel warm-up.
+    warmup: True
+
+    # Grasp sampling per expanded object: uniform sample of the annotated
+    # grasps (no FPS), fixed per-(seed, task, object) RNG stream.
+    sampling:
+      max_grasp_pose_per_object: 64
+      seed: 42               # uniform method only
+      # 2026-11-16: fps (farthest-point over position + fps_rot_w * rotation angle, object
+      # frame, start = grasp nearest the centroid) is the final-experiment default;
+      # uniform = seeded random subset used by every run before 2026-11-16.
+      method: fps
+      fps_rot_w: 0.1
+    # Empty-world cuRobo IK for the expansions (== GO: self-collision only).
+    # batch_size: grasps solved in ONE batched solve_batch call (parallel on
+    # the GPU); larger sets are chunked.
+    ik:
+      num_seed: 32
+      pos_th: 0.002
+      rot_th: 0.02
+      batch_size: 64
+    # Scene point cloud (== GO obs_data_gen pc settings).
+    pc:
+      bound_option: 'panda_w_gripper_sphere'
+      voxel_size: 0.015
+      downscale: 1
+      new_id_method: 'valid'   # KB columns = candidate objects visible in the cloud
+    # Robot point cloud per IK pose (vorm input; == GO ROBOT_PLY_SAMPLE links).
+    robot_pc:
+      points: 100000
+      mode: sample           # sample (default, GO-identical) | cached (per-link cached draw + FK, ~7x faster, 2026-11-22) | batched (cached draw + batched FK + one torch voxel pass per expansion, 2026-11-27)
+      batch_rows: 64         # batched mode: rows per GPU chunk (2026-11-28; peak memory ~ chunk, output identical; 0/null = whole expansion)
+
+    # Target handling. All backends start from the planner-chosen target cached
+    # in task_config.npz (planner_chosen scalar from GORun GT runs or the
+    # per-task planner_chosen_mask written by target_only runs).
+    # g_min clause filter (see LazyKB._build_entry_filtered):
+    #   g_min = clip(ceil(frac * sampling.max_grasp_pose_per_object), 1, g_max)
+    # Applied to target selection (no fallback) and to planning (when the
+    # filtered KB has no plan and `fallback`, the KB is rebuilt with g_min=1).
+    kb_filter:
+      enable: False
+      frac: 0.05
+      g_max: 2
+      fallback: True
+
+    # Pre/post-grasp stages in the KB expansion (2026-11-15; independent of
+    # solution.approach, same offsets). Per stage:
+    #   ik:    the grasp row is kept only if the empty-world IK also solves at
+    #          the stage pose (pre = back along hand z, post = lifted along world z)
+    #   label: the backend (and the GT FCL label) also score the robot at the
+    #          stage configuration; the row's prob is the max, its collision /
+    #          label the OR over grasp + scored stages (robot-only geometry, the
+    #          lifted object itself is NOT part of the post label).
+    #   ik False + label True: the stage IK is solved for the label but a
+    #   failure does not drop the row. Rows carry qpos_<stage>, ok_<stage>,
+    #   collision_<stage>, prob_<stage>, label_<stage> in the lazy h5 dump.
+    stages:
+      pre:  {ik: False, label: False}
+      post: {ik: False, label: False}
+
+    target:
+      require_marker: True     # no cached target -> task is skipped (logged, exit 0)
+      target_only: False       # True: select + cache the target only (gt backend), no execution
+      overwrite: False         # target_only: re-select even when a cached target exists
+
+    # plan_check: motion-plan the found plan step by step before execution.
+    #   off   -> execute the first BC plan (GORun behaviour)
+    #   once  -> run plan_check once, record the result, execute anyway (original LOBS; was called 'log' before 2026-11-28, still accepted)
+    #   prune -> on a failing step prune that object's satisfied clauses from
+    #            the KB and search again (up to max_replan)
+    verify:
+      mode: 'off'            # quoted: a bare `off` is YAML for False
+      max_replan: 5          # 2026-11-16: 3 -> 5 (S1r hit the cap on 1/60 tasks; clause deletion keeps the loop finite)
+      # Reuse verdicts of unchanged plan prefixes across replans (A/B switch).
+      prefix_cache: True
+      motion_gen_timeout: 5.0
+      motion_gen_max_attempts: 10
+      # First plan_check call: graph search on (True, == execution) or
+      # trajopt only (False; cuRobo's auto graph fallback is disabled too).
+      graph_first: True
+      # On 'Opt Fail' / 'Graph Fail' (not IK Fail) run the stage once more
+      # with graph search on and `retry_timeout` seconds.
+      retry_on_opt_fail: False
+      retry_timeout: 3.0
+      # cuRobo ik_fail_return: stop after this many IK failures (null = keep
+      # attempting until max_attempts / timeout).
+      ik_fail_return: null
+      # Grasp-level prune: a step that fails with 'IK Fail' is re-checked by
+      # collision-aware IK with every movable object switched off; if it
+      # still fails, those grasps are removed from the object's clauses
+      # instead of pruning the clause.
+      grasp_prune: False
+      # Premise repair (2026-11-16): when a step fails, find the movable
+      # objects the planner actually hit (collision-aware IK with all movables
+      # off + pykin FCL at that pose for IK Fail / Invalid Problem; a plan with
+      # all movables off + FCL sweep of its waypoints for Opt/Graph Fail) and
+      # ADD them to the step grasps' blocker sets (clause C -> C u B) instead
+      # of deleting the clause. Falls back to the old prune when no movable
+      # blocker is found (fixed-scene collision, timeout) or nothing is new.
+      premise_repair: False
+      repair_sweep_stride: 3   # every n-th waypoint of the movables-off plan is constraint-checked
+      # Incremental re-search (2026-11-16): keep the backward-chaining open /
+      # closed lists across replans and only invalidate the nodes that used a
+      # changed object (see singulation_search.IncrementalSearch). False =
+      # restart the search from the target after every prune/repair.
+      incremental_search: False
+      # Collision-aware IK before the reach plan (plan_goalset runs its own IK
+      # anyway; True only adds the separate `no_ik` failure class, ~3 s/step).
+      pre_ik: False
+      # Max grasps per plan step handed to plan_goalset (farthest-point sample
+      # over the step's grasp poses; 0 = all). Applied to BOTH plan_check and
+      # execution so they plan on the same goalset.
+      max_goalset: 16
+
+    # ---- backend parameters ----
+    gt: {}
+    fcl:
+      pitch: 0.01              # marching-cubes pitch (robot: URDF, like eval.py --robot_geom urdf)
+    grn:
+      grn_path: third_party/geometric_reasoning_networks
+      model_path: third_party/geometric_reasoning_networks/GRN_models/GRN_panda.pt
+      threshold: 0.5
+    vorm:
+      # File-RPC session dir shared with vorm_server_mj.py (vorm conda env).
+      rpc_dir: /tmp/vorm_rpc
+      resp_timeout: 600.0
+      vorm_dir: third_party/VORM
+      # Sent to the server at init (== third_party/VORM/src/config.yaml
+      # `inference`, trimmed to what inference needs; one explicit checkpoint).
+      inference:
+        config_path: third_party/VORM/src/config.yaml
+        checkpoint: /home/jo/HJ/FetchBench-CORL2024/asset_release_v1.3/vorm_obstruction_260516/VORM/ckpt/model-2504439.pth
+        threshold: 0.5
+        batch_size: 32           # final_v1.4/common.sh overrides to 128 (= eval test_fast --batch_size 128, the paper setting)
+        amp: False               # torch.autocast fp16 on the server (eval test_fast.py --amp); off = old behaviour
+        device: auto
+        seed: 42
+        strict_load: False

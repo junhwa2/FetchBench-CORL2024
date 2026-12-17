@@ -1,0 +1,10 @@
+{
+  "eval_total_time_sec": 31.789972066879272,
+  "offline_recon_time_sec": null,
+  "num_h5_files": 60,
+  "num_chunks": null,
+  "num_rows": 8236,
+  "merged_from": [
+    "20261125_153622_occ_urdf_0.03"
+  ]
+}

@@ -1,0 +1,2 @@
+run_id,obstruction_root,method,n,prevalence,precision,recall,f1,ap
+20260918_185718_grn,asset_release_v1.4/Obstruction_260916_sam3d_eval,grn,140095,0.237410,0.307120,0.384787,0.341594,0.319080

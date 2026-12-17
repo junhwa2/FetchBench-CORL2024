@@ -342,6 +342,7 @@ def _emit_dot(kb, goal, plan=None):
 
     visited_obj    = set()
     visited_clause = set()
+    visited_expand = set()    # objs whose clearance sub-tree was emitted (cycle guard)
     visited_edge   = set()    # dedup parent→child edges
 
     plan = plan or []
@@ -425,6 +426,11 @@ def _emit_dot(kb, goal, plan=None):
         entry = kb.get(obj_id)
         if entry is None or _status_of(kb, obj_id) != 'obstructed':
             return
+        # Mutual blocking (A needs B, B needs A) recursed forever here; emit
+        # each obj's clearance once, later visits only add the edge.
+        if int(obj_id) in visited_expand:
+            return
+        visited_expand.add(int(obj_id))
         chosen_idx = chosen.get(int(obj_id))
         obj_in_plan = int(obj_id) in step_of_obj
 

@@ -1,0 +1,3 @@
+run_id,obstruction_root,method,category,n,prevalence,precision,recall,f1,ap,map,target_prevalence,precision_matched,recall_matched,f1_matched,f1_matched_std
+20261125_153656_stat_occ_urdf_0.03,/home/jo/HJ/FetchBench-CORL2024/logs/20261125_153619_occ_urdf_0.03_merged,occ_urdf_0.03,Desk,8236,0.054092,0.516102,0.946740,0.668035,0.491496,0.638436,0.054092,0.516102,0.946740,0.668035,0.000000
+20261125_153656_stat_occ_urdf_0.03,/home/jo/HJ/FetchBench-CORL2024/logs/20261125_153619_occ_urdf_0.03_merged,occ_urdf_0.03,total,8236,0.054092,0.516102,0.946740,0.668035,0.491496,0.638436,,,,,

@@ -602,7 +602,7 @@ class FetchMeshCuroboGORun(FetchMeshCurobo):
             return
         plan_for_dump = list(plan) if plan else []
         exp_root = os.path.join(
-            "runs", self.cfg.get("experiment_name", "default"),
+            self.cfg.get("runs_root", "runs"), self.cfg.get("experiment_name", "default"),
         )
         task_tag = f"t{self.get_task_idx()}"
 
@@ -1396,6 +1396,9 @@ class FetchMeshCuroboGORun(FetchMeshCurobo):
         self._active_plan = plan
         self._obs_grasp   = np.asarray(obs_data['grasp'])    # (num_grasp, 7), robot frame, wxyz
         self._obs_ids     = np.asarray(obs_data['obs_ids'])  # new_id -> pykin/isaac old_id
+        self._obs_target  = np.asarray(obs_data['target'])   # (num_grasp,) target new_id per grasp
+        self._obs_collision = np.asarray(obs_data['collision'])  # (num_grasp, num_obj+1), GT; last col = scene
+        self._obs_qpos    = np.asarray(obs_data['qpos'])     # (num_grasp, 7), data-gen IK arm config per grasp
 
         # Snapshot world poses at plan time so kb_plan_vis_debug renders the
         # *planning* state even if called after sim has stepped. Layout per
@@ -1428,7 +1431,9 @@ class FetchMeshCuroboGORun(FetchMeshCurobo):
         self._dump_kb_and_graph(kb, int(final_target), min_clear, plan, log)
 
         # (c) Plan visualization: kb_vis/t<idx>.png — target obj red,
-        #     per-step representative grasp (first index) as gripper marker.
+        #     per-step representative grasp as gripper marker; the final
+        #     (target) step draws up to kb_plan_vis.num_target_grasps diverse
+        #     grasps, optionally with the ghost robot IK-posed at one of them.
         try:
             self.kb_plan_vis_debug(plan, final_target, env_idx=0)
         except Exception as e:
@@ -1492,7 +1497,14 @@ class FetchMeshCuroboGORun(FetchMeshCurobo):
         self._pykin_robot_geom = "collision"
 
     def kb_plan_vis_debug(self, plan, final_target, env_idx=0):
-        """Render the scene + per-step representative grasp markers to PNG.
+        """Render the scene + per-step grasp markers to PNG.
+
+        Earlier plan steps draw their representative (first) grasp; the final
+        (target) step draws up to `kb_plan_vis.num_target_grasps` grasps,
+        chosen by farthest-point sampling over the step's feasible grasp
+        poses. With `kb_plan_vis.robot_at_grasp`, the ghost robot is posed at
+        the curobo IK solution of one drawn target grasp (per-task random
+        pick, thicker marker tube) instead of its plan-time initial qpos.
 
         Color language is shared with the AND-OR graph via
         `singulation_planner.step_color_rgb`: the last step (target) is red,
@@ -1529,6 +1541,15 @@ class FetchMeshCuroboGORun(FetchMeshCurobo):
         show_robot_table    = bool(vis_cfg.get("show_robot_table", True))
         fade_obstacles      = bool(vis_cfg.get("fade_obstacles",   True))
         gripper_tube_radius = float(vis_cfg.get("gripper_tube_radius", 0.0035))
+        num_target_grasps   = int(vis_cfg.get("num_target_grasps", 1))
+        pad_target_grasps   = bool(vis_cfg.get("pad_target_grasps", False))
+        target_only         = bool(vis_cfg.get("highlight_target_only", False))
+        scene_free_only     = bool(vis_cfg.get("scene_free_target_grasps", False))
+        sample_extra_grasps = bool(vis_cfg.get("sample_extra_target_grasps", False))
+        extra_grasp_cand    = int(vis_cfg.get("extra_grasp_candidates", 200))
+        robot_alpha         = int(vis_cfg.get("robot_alpha", 90))
+        robot_at_grasp      = bool(vis_cfg.get("robot_at_grasp", False))
+        grasp_select_seed   = int(vis_cfg.get("grasp_select_seed", 7))
         # Grasp marker = obj's step color × this factor. Fixed at 0.7 —
         # "shade darker, not muddy", keeps the same hue family as the obj
         # tint so motion intent reads at a glance.
@@ -1560,9 +1581,16 @@ class FetchMeshCuroboGORun(FetchMeshCurobo):
         sbs = snap['scene'][env_idx]
         T_scene = (tr.translation_matrix(sbs[:3])
                    @ tr.quaternion_matrix(_xyzw_to_wxyz(sbs[3:7])))
+        scene_pieces = []  # world-frame Trimesh pieces, reused for the
+                           # gripper-vs-scene check in the extra-grasp sampler
         for f in self.scene_asset[env_idx]['files']:
             mesh = trimesh.load(f).apply_transform(T_scene)
             scene.add_geometry(mesh)
+            if isinstance(mesh, trimesh.Scene):
+                scene_pieces += [m for m in mesh.dump()
+                                 if isinstance(m, trimesh.Trimesh)]
+            elif isinstance(mesh, trimesh.Trimesh):
+                scene_pieces.append(mesh)
 
         # --- Candidate objects (target tinted red) ----------------------
         # `_obs_ids` is new_id → old_id (isaac/pykin); reverse for lookup.
@@ -1579,6 +1607,10 @@ class FetchMeshCuroboGORun(FetchMeshCurobo):
                      @ tr.quaternion_matrix(_xyzw_to_wxyz(obj_state[i, 3:7])))
             new_id = old_to_new.get(int(i))
             in_plan = new_id is not None and new_id in plan_obj_new_ids
+            if target_only:
+                # Only the final target gets a tint; intermediate plan objs
+                # render like every other candidate obj.
+                in_plan = new_id is not None and int(new_id) == int(final_target)
 
             # Re-load the mesh from file so textures/materials survive — the
             # pre-loaded `object_asset[i]['mesh']` was `trimesh.util.concatenate`d
@@ -1634,8 +1666,248 @@ class FetchMeshCuroboGORun(FetchMeshCurobo):
                 # else (non-plan && !fade_obstacles): original material, opaque.
                 scene.add_geometry(piece)
 
-        # --- Robot in initial pose (semi-transparent) ------------------
-        # Snapshot's qpos is the joint state at plan time. pykin's set_transform
+        # --- Target-step grasp diversity + robot-at-grasp IK ------------
+        # The final plan step carries the full feasible grasp id list; pick
+        # up to `num_target_grasps` of them by farthest-point sampling over
+        # pose distance (position + 0.03 m/rad rotation geodesic), seeded
+        # from the representative grasp so the legacy marker stays included.
+        n_grasp = self._obs_grasp.shape[0]
+        final_step_idx = len(plan) - 1
+        target_grasp_sel = []
+        matched_grasp = None            # grasp the ghost robot is posed at
+        matched_at_pregrasp = False     # True → posed at its pre-grasp offset
+        robot_qpos_render = snap['qpos'][env_idx]
+        tgt_ids = [int(g) for g in plan[final_step_idx][1] if 0 <= int(g) < n_grasp]
+        # Optionally keep only grasps with no GT scene collision (h5
+        # `collision` last column) — both for the drawn set and the padding
+        # pool below, so every marker is a pose the scene itself permits.
+        _scene_ok = (lambda g: not bool(self._obs_collision[g, -1])) \
+            if scene_free_only and getattr(self, "_obs_collision", None) is not None \
+            else (lambda g: True)
+        tgt_ids = [g for g in tgt_ids if _scene_ok(g)]
+        if tgt_ids:
+            k = max(1, num_target_grasps)
+            if len(tgt_ids) <= k:
+                target_grasp_sel = list(tgt_ids)
+            else:
+                g = self._obs_grasp[np.asarray(tgt_ids)]
+                dots = np.abs(np.clip(g[:, 3:7] @ g[:, 3:7].T, -1.0, 1.0))
+                dist = (np.linalg.norm(g[:, None, :3] - g[None, :, :3], axis=-1)
+                        + 0.03 * 2.0 * np.arccos(dots))
+                chosen, dmin = [0], dist[0].copy()
+                while len(chosen) < k:
+                    nxt = int(np.argmax(dmin))
+                    chosen.append(nxt)
+                    dmin = np.minimum(dmin, dist[nxt])
+                target_grasp_sel = [tgt_ids[c] for c in chosen]
+        # Optionally pad the drawn set with the target obj's *other* grasp
+        # candidates (h5 `target` column) when the feasible list is smaller
+        # than num_target_grasps — predicted-blocked poses still show grasp
+        # diversity on the target. FPS-extend: each padded grasp maximizes
+        # its min pose distance to everything already selected.
+        n_feasible_sel = len(target_grasp_sel)
+        if (pad_target_grasps and target_grasp_sel
+                and len(target_grasp_sel) < max(1, num_target_grasps)
+                and getattr(self, "_obs_target", None) is not None):
+            sel_set = set(target_grasp_sel)
+            pool = [i for i in range(n_grasp)
+                    if int(self._obs_target[i]) == int(final_target)
+                    and i not in sel_set and _scene_ok(i)]
+            while pool and len(target_grasp_sel) < max(1, num_target_grasps):
+                sel_g  = self._obs_grasp[np.asarray(target_grasp_sel)]
+                pool_g = self._obs_grasp[np.asarray(pool)]
+                dots = np.abs(np.clip(pool_g[:, 3:7] @ sel_g[:, 3:7].T, -1.0, 1.0))
+                d = (np.linalg.norm(pool_g[:, None, :3] - sel_g[None, :, :3], axis=-1)
+                     + 0.03 * 2.0 * np.arccos(dots)).min(axis=1)
+                nxt = int(np.argmax(d))
+                target_grasp_sel.append(pool.pop(nxt))
+
+        # When the h5 set cannot fill num_target_grasps with scene-free poses
+        # (e.g. a shelf-cell target where only one recorded grasp clears the
+        # scene), optionally sample additional candidates from the goal obj's
+        # full grasp annotation, keep those whose *gripper* (hand + fingers,
+        # pykin collision meshes) does not hit the scene meshes, and
+        # FPS-extend the drawn set with them. These extras are markers only —
+        # the ghost robot is still posed at an h5 grasp.
+        extra_target_T = []  # robot-frame 4x4 grasp transforms
+        k_want = max(1, num_target_grasps)
+        if (sample_extra_grasps and scene_free_only and target_grasp_sel
+                and len(target_grasp_sel) < k_want):
+            try:
+                import trimesh.collision as tcoll
+                goal_old = int(self._obs_ids[int(final_target)])
+                ann = self.obj_grasp_poses[env_idx][goal_old].detach().cpu().numpy()
+                arng = np.random.default_rng(
+                    [grasp_select_seed, self.get_task_idx(), 1])
+                if len(ann) > extra_grasp_cand:
+                    ann = ann[arng.choice(len(ann), extra_grasp_cand,
+                                          replace=False)]
+                obj_row = obj_state[goal_old]
+                T_obj_world = (tr.translation_matrix(obj_row[:3])
+                               @ tr.quaternion_matrix(_xyzw_to_wxyz(obj_row[3:7])))
+
+                # Calibrate grasp-frame -> panda_hand offset from one h5 row
+                # (grasp pose + its data-gen qpos), then lift the gripper's
+                # collision meshes (hand + fingers, open) into any grasp frame.
+                ref = int(target_grasp_sel[0])
+                T_ref_grasp = (tr.translation_matrix(self._obs_grasp[ref, :3])
+                               @ tr.quaternion_matrix(self._obs_grasp[ref, 3:7]))
+                self._ensure_pykin_robot()
+                self.pykin_robot.set_transform(self._obs_qpos[ref])
+                self.pykin_robot.open_gripper()
+                info = self.pykin_robot.info[self._pykin_robot_geom]
+                T_hand_robot = np.asarray(info["panda_hand"][3])
+                X_grasp_hand = np.linalg.inv(T_ref_grasp) @ T_hand_robot
+                grip_pieces = []  # (mesh, T_hand_link)
+                for link in ("panda_hand", "panda_leftfinger", "panda_rightfinger"):
+                    if link not in info or info[link][1] != "mesh":
+                        continue
+                    rel = np.linalg.inv(T_hand_robot) @ np.asarray(info[link][3])
+                    md = info[link][2] if isinstance(info[link][2], list) else [info[link][2]]
+                    grip_pieces += [(m, rel) for m in md
+                                    if isinstance(m, trimesh.Trimesh)]
+
+                cm_scene = tcoll.CollisionManager()
+                for mi, m in enumerate(scene_pieces):
+                    cm_scene.add_object(f"scene_{mi}", m)
+
+                cand = []
+                for a in ann:
+                    T_local = (tr.translation_matrix(a[:3])
+                               @ tr.quaternion_matrix(_xyzw_to_wxyz(a[3:7])))
+                    T_world_grasp = T_obj_world @ T_local
+                    T_world_hand = T_world_grasp @ X_grasp_hand
+                    hit = any(cm_scene.in_collision_single(m, transform=T_world_hand @ rel)
+                              for m, rel in grip_pieces)
+                    if not hit:
+                        cand.append(np.linalg.inv(T_world_robot) @ T_world_grasp)
+
+                # FPS-extend over the already-selected h5 grasps + extras.
+                have = [(self._obs_grasp[g, :3], self._obs_grasp[g, 3:7])
+                        for g in target_grasp_sel]
+                cand = [(T[:3, 3], tr.quaternion_from_matrix(T), T) for T in cand]
+                while cand and len(have) < k_want:
+                    best_i, best_d = -1, -1.0
+                    for ci, (cp, cq, _) in enumerate(cand):
+                        d = min(np.linalg.norm(cp - hp) + 0.03 * 2.0 * np.arccos(
+                                    min(1.0, abs(float(np.dot(cq, hq)))))
+                                for hp, hq in have)
+                        if d > best_d:
+                            best_i, best_d = ci, d
+                    cp, cq, cT = cand.pop(best_i)
+                    have.append((cp, cq))
+                    extra_target_T.append(cT)
+                print(f"[kb_plan_vis] extra scene-free target grasps: "
+                      f"{len(extra_target_T)} sampled from annotation "
+                      f"({len(cand) + len(extra_target_T)} candidates passed "
+                      f"the gripper-vs-scene check)")
+            except Exception as e:
+                print(f"[kb_plan_vis] extra target grasp sampling failed: "
+                      f"{type(e).__name__}: {e} — drawing h5 grasps only")
+                extra_target_T = []
+        if robot_at_grasp and target_grasp_sel:
+            # Deterministic per-task pick; walk the rest in shuffled order
+            # when IK rejects the pick. Collision toggling mirrors
+            # sample_plan_step_grasp_pose (grasp poses touch the target obj).
+            rng = np.random.default_rng([grasp_select_seed, self.get_task_idx()])
+            feas, padded = (target_grasp_sel[:n_feasible_sel],
+                            target_grasp_sel[n_feasible_sel:])
+            order = ([feas[i] for i in rng.permutation(len(feas))] +
+                     [padded[i] for i in rng.permutation(len(padded))])
+            # The obstruction h5 already stores the data-gen IK solution per
+            # grasp (`qpos` dataset) — the exact arm config whose robot ply /
+            # GT collision row was recorded. Prefer it: no curobo solve, no
+            # world relaxation, and it works for near-reach-limit poses that
+            # the online IK rejects (e.g. deep shelf-cell grasps).
+            obs_qpos = getattr(self, "_obs_qpos", None)
+            if obs_qpos is not None and len(obs_qpos) == n_grasp:
+                matched_grasp = int(order[0])
+                robot_qpos_render = np.asarray(obs_qpos[matched_grasp],
+                                               dtype=np.float64)
+                print(f"[kb_plan_vis] robot_at_grasp: posed from h5 data-gen "
+                      f"qpos of grasp {matched_grasp}")
+            # The vis renders the *plan-time* world, where the target's grasps
+            # may only be reachable once obstacles are cleared — so relax the
+            # IK world in escalating passes until one grasp solves, then
+            # restore every toggle. Only `ik_collision` (the ik_solver's own
+            # checker) is touched; motion generators never see this. The
+            # ghost is a "where the hand will end up" overlay, so a pose
+            # ignoring to-be-cleared obstacles is the honest picture.
+            #   pass 1: plan objs off (intermediates + target)
+            #   pass 2: + every obstruction-candidate obj off
+            #   pass 3: + scene meshes off (pure reach vs table/self-collision)
+            plan_old = [int(self._obs_ids[int(o)]) for o, _ in plan]
+            cand_old = [int(i) for i in self._obs_ids]
+            n_scene_mesh = len(self.scene_asset[env_idx]['files'])
+            passes = [] if matched_grasp is not None else [
+                ("plan objs off",  [f'env_{env_idx}_obj_{j}' for j in plan_old]),
+                ("all objs off",   [f'env_{env_idx}_obj_{j}' for j in cand_old]),
+                ("scene mesh off", [f'env_{env_idx}_mesh_{j}' for j in range(n_scene_mesh)]),
+            ]
+            toggled = []
+            try:
+                for pass_name, names in passes:
+                    for name in names:
+                        if name in toggled:
+                            continue
+                        try:
+                            self.ik_collision.enable_obstacle(
+                                name, enable=False, env_idx=env_idx)
+                            toggled.append(name)
+                        except Exception:
+                            pass  # obstacle name absent from this world
+                    # Per grasp: try the grasp pose itself, then its pre-grasp
+                    # (offset back along the approach axis, same construction
+                    # as sample_plan_step_grasp_pose) — a grasp deep inside a
+                    # shelf cell is often unreachable while its approach pose
+                    # still solves, and "arm approaching the marker" is the
+                    # next-best honest picture.
+                    pg_off_pos = to_torch(
+                        [0, 0, -self.cfg["solution"]["pre_grasp_offset"]],
+                        device=self.tensor_args.device, dtype=torch.float).unsqueeze(0)
+                    pg_off_quat = to_torch([1, 0, 0, 0],
+                        device=self.tensor_args.device, dtype=torch.float).unsqueeze(0)
+                    pre_grasp_offset = Pose(pg_off_pos, pg_off_quat)
+                    for use_pregrasp in (False, True):
+                        for g in order:
+                            gp = (torch.from_numpy(self._obs_grasp[int(g)])
+                                  .to(self.tensor_args.device).float().unsqueeze(0))
+                            pose = Pose(gp[..., :3], gp[..., 3:7])
+                            if use_pregrasp:
+                                pose = pose.multiply(pre_grasp_offset)
+                            ik = self.ik_solver.solve_batch_env(pose)
+                            torch.cuda.synchronize()
+                            if bool(ik.success.reshape(-1)[0]):
+                                robot_qpos_render = (
+                                    ik.solution.reshape(-1, ik.solution.shape[-1])[0, :7]
+                                    .detach().cpu().numpy())
+                                matched_grasp = int(g)
+                                matched_at_pregrasp = use_pregrasp
+                                break
+                        if matched_grasp is not None:
+                            break
+                    if matched_grasp is not None:
+                        print(f"[kb_plan_vis] robot_at_grasp: solved with "
+                              f"'{pass_name}' relaxation"
+                              + (" at PRE-grasp pose" if matched_at_pregrasp else ""))
+                        break
+                if matched_grasp is None:
+                    print("[kb_plan_vis] robot_at_grasp: no IK-feasible target "
+                          "grasp even with relaxed world — robot stays at init pose")
+            except Exception as e:
+                print(f"[kb_plan_vis] robot_at_grasp IK failed: "
+                      f"{type(e).__name__}: {e} — robot stays at init pose")
+            finally:
+                for name in toggled:
+                    try:
+                        self.ik_collision.enable_obstacle(
+                            name, enable=True, env_idx=env_idx)
+                    except Exception:
+                        pass
+
+        # --- Robot ghost (semi-transparent) ----------------------------
+        # Posed at the plan-time qpos, or at the IK solution of the matched
+        # target grasp when `robot_at_grasp` found one. pykin's set_transform
         # updates info[geom][link][3] = h_mat (in robot frame), which we then
         # carry to world via T_world_robot. Alpha < 255 → translucent so the
         # robot reads as a "ghost" overlay rather than blocking objects/grasps.
@@ -1643,8 +1915,8 @@ class FetchMeshCuroboGORun(FetchMeshCurobo):
         if show_robot_table:
             try:
                 self._ensure_pykin_robot()
-                self.pykin_robot.set_transform(snap['qpos'][env_idx])
-                robot_color = [180, 180, 220, 90]  # light blue, ~35% alpha
+                self.pykin_robot.set_transform(robot_qpos_render)
+                robot_color = [180, 180, 220, robot_alpha]  # light blue ghost
                 for link, info in self.pykin_robot.info[self._pykin_robot_geom].items():
                     if info[1] != "mesh":
                         continue
@@ -1670,31 +1942,51 @@ class FetchMeshCuroboGORun(FetchMeshCurobo):
                             [-1, 0, 0, 0],
                             [0, 0, 1, 0],
                             [0, 0, 0, 1]])
-        n_grasp = self._obs_grasp.shape[0]
         n_drawn = 0
         for step_idx, (obj_id_new, grasp_ids) in enumerate(plan):
             if not grasp_ids:
                 continue
-            g = int(grasp_ids[0])
-            if not (0 <= g < n_grasp):
-                print(f"[kb_plan_vis] step {step_idx}: grasp idx {g} OOB "
-                      f"(num_grasp={n_grasp}) — skipped")
-                continue
-            pos  = self._obs_grasp[g, :3]
-            quat = self._obs_grasp[g, 3:7]  # wxyz
-            T_robot_grasp = (tr.translation_matrix(pos)
-                             @ tr.quaternion_matrix(quat))
-            T_grasp = T_world_robot @ T_robot_grasp @ vis_rot
+            if target_only and step_idx != final_step_idx:
+                continue  # no colored markers on intermediate plan objs
+            # Final step: the diverse FPS subset; earlier steps: the
+            # representative (first) grasp, as before.
+            if step_idx == final_step_idx and target_grasp_sel:
+                draw_ids = target_grasp_sel
+            else:
+                draw_ids = [int(grasp_ids[0])]
             # Same color FAMILY as the obj tint above, but darkened by a
             # fixed factor so the gripper outline pops against the obj that
             # shares its base hue (alpha=200 tint vs solid darker gripper).
             base = step_color_rgb(step_idx, len(plan))
             color = [max(0, min(255, int(round(c * grasp_color_darken))))
                      for c in base]
-            scene.add_geometry(
-                create_gripper_marker(color, tube_radius=gripper_tube_radius)
-                .apply_transform(T_grasp))
-            n_drawn += 1
+            for g in draw_ids:
+                if not (0 <= g < n_grasp):
+                    print(f"[kb_plan_vis] step {step_idx}: grasp idx {g} OOB "
+                          f"(num_grasp={n_grasp}) — skipped")
+                    continue
+                pos  = self._obs_grasp[g, :3]
+                quat = self._obs_grasp[g, 3:7]  # wxyz
+                T_robot_grasp = (tr.translation_matrix(pos)
+                                 @ tr.quaternion_matrix(quat))
+                T_grasp = T_world_robot @ T_robot_grasp @ vis_rot
+                # The grasp the ghost robot is posed at gets a thicker tube
+                # so "the robot is reaching for THIS one" reads at a glance.
+                tube = (gripper_tube_radius * 1.8 if g == matched_grasp
+                        else gripper_tube_radius)
+                scene.add_geometry(
+                    create_gripper_marker(color, tube_radius=tube)
+                    .apply_transform(T_grasp))
+                n_drawn += 1
+            if step_idx == final_step_idx:
+                # Annotation-sampled scene-free extras (markers only; the
+                # ghost robot always matches an h5 grasp).
+                for T_rg in extra_target_T:
+                    T_extra = T_world_robot @ T_rg @ vis_rot
+                    scene.add_geometry(
+                        create_gripper_marker(color, tube_radius=gripper_tube_radius)
+                        .apply_transform(T_extra))
+                    n_drawn += 1
 
         # --- Render one PNG per Isaac Gym camera -----------------------
         # Match the sim's intrinsics so the trimesh shots line up with what
@@ -1712,7 +2004,7 @@ class FetchMeshCuroboGORun(FetchMeshCurobo):
         scene.camera.resolution = out_res
 
         out_dir = os.path.join(
-            "runs", self.cfg.get("experiment_name", "default"), "kb_vis")
+            self.cfg.get("runs_root", "runs"), self.cfg.get("experiment_name", "default"), "kb_vis")
         os.makedirs(out_dir, exist_ok=True)
         task_tag = f"t{self.get_task_idx()}"
 
@@ -1729,6 +2021,9 @@ class FetchMeshCuroboGORun(FetchMeshCurobo):
 
         print(f"[kb_plan_vis] saved {len(saved)} views to {out_dir}/{task_tag}_cam*.png "
               f"(plan_steps={len(plan)}, grasp_markers={n_drawn}, "
+              f"target_grasps={len(target_grasp_sel)} "
+              f"({n_feasible_sel} feasible + {len(target_grasp_sel) - n_feasible_sel} padded), "
+              f"robot_at_grasp={matched_grasp if matched_grasp is not None else 'init'}, "
               f"fov={hfov:.1f}°x{vfov:.1f}°, res={out_res}, "
               f"show_robot_table={show_robot_table}, fade_obstacles={fade_obstacles}, "
               f"gripper_tube_radius={gripper_tube_radius})")

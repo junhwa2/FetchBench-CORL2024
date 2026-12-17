@@ -80,6 +80,11 @@ def _eval_success_bool(val):
 _STEP_KEEP_NAMES = (
     "plan_success", "plan_failure",
     "execute_success", "execute_failure",
+    # sticky gripper (2026-11-14)
+    "attach_ok", "attach_retry", "attach_err_pos", "attach_err_rot",
+    "replay", "replay_fallback",
+    # pre/post-grasp stages (2026-11-15)
+    "replay_carry_replan",
 )
 
 
@@ -134,7 +139,25 @@ def npy_to_csv(npy_path, csv_path):
         # Planner pipeline flags — written by solve(); always present once
         # the planner-aware branch has run.
         for k in ("bc_plan_length", "bc_plan_time",
-                  "target_exist", "bc_plan_exist", "motion_plan_success"):
+                  "target_exist", "bc_plan_exist", "motion_plan_success",
+                  # lazy in-sim search (FetchMeshCuroboGORunLazy) breakdown:
+                  # bc_plan_time = sample + ik + infer_gpu + search + mplan
+                  "bc_sample_time", "bc_ik_time", "bc_infer_time", "bc_infer_gpu_time",
+                  "bc_search_time", "bc_mplan_time",
+                  "n_infer_calls", "n_infer_rows", "n_infer_batches",
+                  "n_plan_check_fail", "n_expand", "search_reason",
+                  # verify / filter diagnostics (2026-11-13)
+                  "g_min", "kb_filter_fallback", "plan_min_usable", "n_replan",
+                  "n_retry", "n_ik_fail_steps", "n_grasp_prune",
+                  "mp_ik_time", "mp_graph_time", "mp_opt_time",
+                  # sticky gripper (2026-11-14)
+                  "sticky", "n_attach_retry", "n_attach_fail", "n_geom_checked", "n_geom_filtered",
+                  "replay", "n_replay_steps", "n_replay_fallback",
+                  # pre/post-grasp stages (2026-11-15)
+                  "approach", "kb_stages", "n_stage_drop", "n_replay_carry_replan",
+                  # premise repair (2026-11-16)
+                  "premise_repair", "n_premise_repair", "n_repair_cells", "n_repair_nofind",
+                  "incremental_search", "search_n_pop", "search_n_dropped", "search_n_reopened"):
             if k in extra:
                 row[k] = extra[k]
 

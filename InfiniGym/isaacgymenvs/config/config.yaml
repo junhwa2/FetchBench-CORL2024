@@ -43,6 +43,10 @@ force_render: True
 # disables rendering
 headless: False
 
+# optional output root for runs/ and videos/ (sh scripts also put logs_sim/ there).
+# '' -> legacy layout next to the working directory (./runs, ./videos)
+result_dir: ''
+
 # set default task and default training config based on task
 defaults:
   - task: FetchBase

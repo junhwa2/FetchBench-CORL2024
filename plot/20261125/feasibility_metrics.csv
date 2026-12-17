@@ -1,0 +1,14 @@
+run_id,obstruction_root,method,n,prevalence,precision,recall,f1,ap
+20261125_161912_stat_vorm,/home/jo/HJ/FetchBench-CORL2024/logs/20261125_vorm_obstruction,vorm,140095,0.237410,0.865582,0.993025,0.924934,0.986715
+20261125_161925_fcl_urdf_0.03,/home/jo/HJ/FetchBench-CORL2024/asset_release_v1.5/Obstruction_261111_60_111,fcl_urdf_0.03,140095,0.237410,0.962655,0.275135,0.427957,0.436951
+20261125_162628_fcl_urdf_0.025,/home/jo/HJ/FetchBench-CORL2024/asset_release_v1.5/Obstruction_261111_60_111,fcl_urdf_0.025,140095,0.237410,0.966546,0.384817,0.550471,0.517994
+20261125_163339_fcl_urdf_0.02,/home/jo/HJ/FetchBench-CORL2024/asset_release_v1.5/Obstruction_261111_60_111,fcl_urdf_0.02,140095,0.237410,0.965968,0.506073,0.664181,0.606114
+20261125_164101_fcl_urdf_0.015,/home/jo/HJ/FetchBench-CORL2024/asset_release_v1.5/Obstruction_261111_60_111,fcl_urdf_0.015,140095,0.237410,0.965717,0.660613,0.784546,0.718540
+20261125_164907_fcl_urdf_0.01,/home/jo/HJ/FetchBench-CORL2024/asset_release_v1.5/Obstruction_261111_60_111,fcl_urdf_0.01,140095,0.237410,0.960699,0.845941,0.899675,0.849270
+20261125_165721_occ_urdf_0.03,/home/jo/HJ/FetchBench-CORL2024/asset_release_v1.5/Obstruction_261111_60_111,occ_urdf_0.03,140095,0.237410,0.956522,0.136921,0.239552,0.335872
+20261125_171134_occ_urdf_0.025,/home/jo/HJ/FetchBench-CORL2024/asset_release_v1.5/Obstruction_261111_60_111,occ_urdf_0.025,140095,0.237410,0.963641,0.226308,0.366536,0.401762
+20261125_172545_occ_urdf_0.02,/home/jo/HJ/FetchBench-CORL2024/asset_release_v1.5/Obstruction_261111_60_111,occ_urdf_0.02,140095,0.237410,0.968571,0.335418,0.498280,0.482655
+20261125_180857_stat_occ_urdf_0.01,/home/jo/HJ/FetchBench-CORL2024/logs/20261125_175544_occ_urdf_0.01_merged,occ_urdf_0.01,140095,0.237410,0.968007,0.721407,0.826709,0.764468
+20261125_180910_grn,/home/jo/HJ/FetchBench-CORL2024/asset_release_v1.5/Obstruction_261111_60_111,grn,140095,0.237410,0.307120,0.384787,0.341594,0.319080
+20261125_180929_cbn,/home/jo/HJ/FetchBench-CORL2024/asset_release_v1.5/Obstruction_261111_60_111,cbn,140095,0.237410,0.414515,0.220144,0.287566,0.276399
+20261127_074410_stat_occ_urdf_0.015,/home/jo/HJ/FetchBench-CORL2024/logs/20261127_072718_occ_urdf_0.015_merged,occ_urdf_0.015,140095,0.237410,0.968920,0.493957,0.654333,0.598744

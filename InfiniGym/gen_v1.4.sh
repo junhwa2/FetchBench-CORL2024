@@ -23,8 +23,7 @@ SCENE_SET=(
 )
 
 TASK_PATH=Task_260513_60_111
-OBS_PATH=Obstruction_260908_60_111
-
+OBS_PATH=Obstruction_260916_sam3d_eval
 
 # Scene Config Generation
 # python ../scripts/generate_scene_yaml.py --asset-root $ASSET_PATH/$TASK_PATH/benchmark_val --output-dir isaacgymenvs/config/scene/benchmark_val_v1.4
@@ -53,6 +52,22 @@ run() {
         scene=$scene ; } > "$LOG_DIR/$log_name" 2>&1
 }
 
+for entry in "${SCENE_SET[@]}"; do
+    read -r CAT N_TRAIN N_VAL N_EVAL <<< "$entry"
+    echo ">>> Category: $CAT (train=$N_TRAIN val=$N_VAL eval=$N_EVAL)"
+    for i in $(seq 0 $((N_TRAIN - 1))); do
+        run benchmark_train_v1.4/RigidObj${CAT}_$i
+    done
+done
+
+for entry in "${SCENE_SET[@]}"; do
+    read -r CAT N_TRAIN N_VAL N_EVAL <<< "$entry"
+    echo ">>> Category: $CAT (train=$N_TRAIN val=$N_VAL eval=$N_EVAL)"
+    for i in $(seq 0 $((N_VAL - 1))); do
+        run benchmark_val_v1.4/RigidObj${CAT}_$i
+    done
+done
+
 echo "=== Start: $(date) ==="
 for entry in "${SCENE_SET[@]}"; do
     read -r CAT N_TRAIN N_VAL N_EVAL <<< "$entry"
@@ -62,21 +77,6 @@ for entry in "${SCENE_SET[@]}"; do
     done
 done
 
-# for entry in "${SCENE_SET[@]}"; do
-#     read -r CAT N_TRAIN N_VAL N_EVAL <<< "$entry"
-#     echo ">>> Category: $CAT (train=$N_TRAIN val=$N_VAL eval=$N_EVAL)"
-#     for i in $(seq 0 $((N_TRAIN - 1))); do
-#         run benchmark_train_v1.4/RigidObj${CAT}_$i
-#     done
-# done
-
-# for entry in "${SCENE_SET[@]}"; do
-#     read -r CAT N_TRAIN N_VAL N_EVAL <<< "$entry"
-#     echo ">>> Category: $CAT (train=$N_TRAIN val=$N_VAL eval=$N_EVAL)"
-#     for i in $(seq 0 $((N_VAL - 1))); do
-#         run benchmark_val_v1.4/RigidObj${CAT}_$i
-#     done
-# done
 echo "=== End: $(date) ==="
 
 # # Validate Obstruction Data and Generate Metadata

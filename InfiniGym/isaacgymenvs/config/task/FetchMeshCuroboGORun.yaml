@@ -98,6 +98,41 @@ solution:
     # 0.002 reproduces the legacy hard-coded value; 0.0035 is the new
     # default — chunkier without overwhelming the obj.
     gripper_tube_radius: 0.0035
+    # How many diverse grasp markers to draw for the *final* (target) step.
+    # Selected by farthest-point sampling over the step's feasible grasp
+    # poses (always keeps the representative grasp). 1 = legacy single
+    # marker. Earlier plan steps always draw one marker.
+    num_target_grasps: 5
+    # When the target step's feasible grasp list is smaller than
+    # num_target_grasps, pad the drawn set with the target obj's other grasp
+    # candidates from the obstruction h5 (predicted-blocked poses included)
+    # so the figure still shows grasp diversity on the target.
+    pad_target_grasps: True
+    # Pose the ghost robot at one of the drawn target grasps (curobo IK)
+    # instead of its plan-time initial qpos. The matched marker is drawn
+    # with a thicker tube. Falls back to the initial pose when no drawn
+    # grasp is IK-feasible. False = legacy initial-pose ghost.
+    robot_at_grasp: True
+    # Per-task RNG stream seed for choosing which drawn grasp the robot
+    # matches (tries the rest in shuffled order if IK fails on the pick).
+    grasp_select_seed: 7
+    # Color ONLY the final target (red tint + red grasp markers). Intermediate
+    # plan objs keep their original material like every other candidate obj,
+    # and their step-colored grasp markers are not drawn. False = legacy
+    # per-step color cycling.
+    highlight_target_only: True
+    # Only draw (and pad with) target grasps that have no GT scene collision
+    # (h5 `collision` last column) — poses the scene geometry itself permits.
+    scene_free_target_grasps: True
+    # When scene-free h5 grasps cannot fill num_target_grasps, sample extra
+    # candidates from the goal obj's full grasp annotation, keep those whose
+    # gripper (hand+fingers) clears the scene meshes, and draw them as
+    # additional markers. The ghost robot still poses at an h5 grasp.
+    sample_extra_target_grasps: True
+    extra_grasp_candidates: 200
+    # Ghost robot opacity (0-255 alpha). 90 = legacy ~35%; higher = more
+    # opaque. Table keeps its own fixed ghost alpha.
+    robot_alpha: 140
 
   # --- Singulation data sources ---
   # Obstruction GT folder under $ASSET_PATH, including benchmark split.

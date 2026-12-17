@@ -43,6 +43,7 @@ from pykin.utils import plot_utils as p_utils
 
 import open3d as o3d
 import h5py
+import imageio.v3 as iio
 import matplotlib.pyplot as plt
 from torch_geometric.data import Data
 import isaacgymenvs.tasks.fetch.utils.grn_utils as grn_utils
@@ -71,6 +72,15 @@ GRIPPER_PLY_SAMPLE = {
 
 # Env-local offset of the empty "stage" used by compute_visibility's solo captures.
 VISIBILITY_STAGE_OFFSET = [0.0, -80.0, 60.0]
+
+# Wrist camera-mount box: collision-manager object name and the parked pose used
+# while the box is registered but inactive for the current task (far below the
+# workspace, so it can never collide).
+CAM_BOX_NAME = "cam_box"
+CAM_BOX_PARKED = np.array([[1., 0., 0., 0.],
+                           [0., 1., 0., 0.],
+                           [0., 0., 1., -100.],
+                           [0., 0., 0., 1.]])
 
 class IsaacGymId:
     ROBOT = 1
@@ -158,6 +168,29 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
         self.pykin_robot.setup_link_name(base_name='panda_link0', eef_name='panda_link7')
         self.pykin_robot_collision = CollisionManager(is_robot=True)
         self.pykin_robot_collision.setup_robot_collision(self.pykin_robot, geom="collision")
+
+        # Wrist camera-mount box attached to panda_hand (vorm_pipeline robot_cam_box
+        # spec). Registered ONCE at init (before the collision_link_names snapshot
+        # below) so the h5 link_collision column set stays fixed across tasks;
+        # tasks with the box off park it far below the workspace instead.
+        cam_box_cfg = self.cfg["obs_data_gen"].get("cam_box", {}) or {}
+        self.cam_box_mode = cam_box_cfg.get("mode", "off")
+        assert self.cam_box_mode in ("off", "on", "random"), \
+            f"cam_box.mode must be 'off', 'on' or 'random', got {self.cam_box_mode}"
+        self.cam_box_prob = float(cam_box_cfg.get("prob", 0.5))
+        self.cam_box_seed = int(cam_box_cfg.get("seed", 123))
+        self.cam_box_link = cam_box_cfg.get("link", "panda_hand")
+        self.cam_box_xyz = np.asarray(list(cam_box_cfg.get("xyz", [0.0425, 0.0, 0.035])), dtype=np.float64)
+        self.cam_box_size = np.asarray(list(cam_box_cfg.get("size", [0.045, 0.13, 0.05])), dtype=np.float64)
+        self.cam_box_T_link = np.eye(4)  # link frame -> box center (no rotation)
+        self.cam_box_T_link[:3, 3] = self.cam_box_xyz
+        self.cam_box_on = False          # per-task state, drawn in set_task_snapshot
+        self._cam_box_h_mat = None       # base-frame box pose at the current pykin qpos
+        if self.cam_box_mode != 'off':
+            self.pykin_robot_collision.add_object(CAM_BOX_NAME, gtype="box",
+                                                  gparam=tuple(self.cam_box_size),
+                                                  h_mat=CAM_BOX_PARKED)
+
         # All registered robot collision links, in fixed (insertion) order.
         # Used as the column order of the h5 `link_collision` dataset.
         self.collision_link_names = list(self.pykin_robot_collision._objs)
@@ -188,12 +221,37 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
         self.pc_new_id_method = self.cfg["obs_data_gen"]["pc_new_id_method"]
         self.pc_bound_option = self.cfg["obs_data_gen"]["pc_bound_option"]
         self.pc_voxel_size = self.cfg["obs_data_gen"]["pc_voxel_size"]
+        # pixel stride for pc backprojection: keeps ply density at the legacy
+        # 640x480-equivalent grid while the camera renders at high resolution
+        # (sam3d dump always uses the full-res buffers, see save_sam3d_data)
+        self.pc_downscale = self.cfg["obs_data_gen"].get("pc_downscale", 1)
+        # Data-cam selection for pc_cam ply: 'all' (merge, legacy), 'random'
+        # (one cam per task) or an int (that cam fixed). Resolved per task in
+        # set_task_snapshot; the pick is recorded in h5 as `pc_cam_idx` (-1 = all).
+        self.pc_cam_select = self.cfg["obs_data_gen"].get("pc_cam_select", "all")
+        self.pc_cam_select_seed = int(self.cfg["obs_data_gen"].get("pc_cam_select_seed", 42))
+        num_cam = self.cfg["env"]["cam"]["num_cam"]
+        if isinstance(self.pc_cam_select, int):
+            assert 0 <= self.pc_cam_select < num_cam, \
+                f"pc_cam_select={self.pc_cam_select} out of range for num_cam={num_cam}"
+        else:
+            assert self.pc_cam_select in ("all", "random"), \
+                f"pc_cam_select must be 'all', 'random' or an int, got {self.pc_cam_select!r}"
+        self.pc_cam_idx = -1  # per-task state (-1 = all data cams merged)
         self.mesh_points = ROBOT_PLY_SAMPLE['points']
         self.mesh_links = ROBOT_PLY_SAMPLE['links']
+        # Links whose world contacts count toward the per-object collision mask
+        # (link0~3 contacts are excluded there); the wrist cam box counts when active.
+        self.collision_mask_links = set(self.mesh_links)
+        if self.cam_box_mode != 'off':
+            self.collision_mask_links.add(CAM_BOX_NAME)
         self.debug_viz = self.cfg['obs_data_gen']['debug_viz']
 
         # Gripper-only PLY saving (fixed GRIPPER_PLY_SAMPLE spec)
         self.save_gripper = self.cfg["obs_data_gen"].get("save_gripper", False)
+
+        # SAM-3D dump: per-camera RGB/mask PNGs + cam_data h5 (raw depth + conversion params)
+        self.save_sam3d = self.cfg["obs_data_gen"].get("save_sam3d", False)
 
         # Per-object visibility (occlusion ratio) via remote-stage solo captures
         self.save_visibility = self.cfg["obs_data_gen"].get("save_visibility", False)
@@ -224,6 +282,11 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
             vis_dir = obs_dir + '/visibility'
             if not os.path.exists(vis_dir):
                 os.makedirs(vis_dir)
+
+        if self.save_sam3d:
+            sam3d_dir = obs_dir + '/sam3d'
+            if not os.path.exists(sam3d_dir):
+                os.makedirs(sam3d_dir)
                 
         assert self.arm_control_type == 'joint'
 
@@ -337,13 +400,20 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
         
         if goal_qpos.shape[0] > 7:
             goal_qpos = goal_qpos[:7]
-        goal_eef = self.pykin_robot.forward_kin(goal_qpos)[self.pykin_robot.eef_name] # transform matrix in robot base frames
+        fk = self.pykin_robot.forward_kin(goal_qpos)
+        goal_eef = fk[self.pykin_robot.eef_name] # transform matrix in robot base frames
         self.pykin_robot.set_transform(goal_qpos)
         if open_gripper:
             self.pykin_robot.open_gripper()
         for link, info in self.pykin_robot.info[self.pykin_robot_collision.geom].items():
             if link in self.pykin_robot_collision._objs:
                 self.pykin_robot_collision.set_transform(name=link, h_mat=info[3])
+        if self.cam_box_on:
+            # Wrist cam-mount box follows the hand link: T_base_box = FK(link) @ T_xyz
+            # (vorm_pipeline cam_box_pose convention). Parked tasks never reach here
+            # because cam_box_on is False and the box stays at CAM_BOX_PARKED.
+            self._cam_box_h_mat = np.asarray(fk[self.cam_box_link].h_mat) @ self.cam_box_T_link
+            self.pykin_robot_collision.set_transform(name=CAM_BOX_NAME, h_mat=self._cam_box_h_mat)
         
         # convert goal_eef from Transform to Numpy array in shape (7,) with (x, y, z, qw, qx, qy, qz)
         goal_eef = np.concatenate([goal_eef.pos, goal_eef.rot]) # rot in wxyz
@@ -459,12 +529,14 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
         - pc: in old_id (IsaacGym) manner
         get point cloud from camera data, scene and non-task-candidate objects are excluded, filter by bound and downsample.
         """
-        # Get segmented point cloud from camera data
+        # Get segmented point cloud from camera data (pc_cam_idx >= 0 restricts
+        # the merge to the per-task selected data cam, -1 keeps the legacy all-cam merge)
         point_clouds = self.get_camera_data(
             tensor_ptd=True,
             ptd_in_robot_base=True,
             segmented_ptd=True,
-            ptd_downscale=1
+            ptd_downscale=self.pc_downscale,
+            ptd_cam_indices=[self.pc_cam_idx] if self.pc_cam_idx >= 0 else None
         )["camera_pointcloud_seg"]
         seg_pts = point_clouds[env_idx]["by_seg"] # {seg_id(int): points(np.ndarray, N x 3)}
         
@@ -512,8 +584,93 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
             "rgb": rgb,
             "id": id,
         }
-        
+
         return pc
+
+    def save_sam3d_data(self):
+        """
+        Dump per-camera RGB/mask PNGs and sam3d/cam_data_t{idx}.h5 holding the raw
+        depth buffers plus every parameter needed to reconstruct the robot-frame
+        point cloud offline (mask/seg lives only in the PNG — lossless uint8).
+        Must be called at the same sim state as the pc_cams snapshot so the two match.
+        Single-env only.
+
+        h5 layout:
+          meta/    depth_min, depth_max, pc_voxel_size, pc_bound_option,
+                   pc_bound/{...}, seg_id/{...}, target_seg_id
+          robot/   base_pos, base_quat_xyzw
+          cam_{j}/ depth, proj_matrix, view_matrix, env_origin, rgb_file, mask_file
+        """
+        assert self.num_envs == 1, "save_sam3d_data assumes a single env"
+        t = self.get_task_idx()
+        num_cam = self.cfg["env"]["cam"]["num_cam"]
+        sam3d_dir = os.path.join(self.obs_dir, 'sam3d')
+
+        cam_data = self.get_camera_data(numpy_rgb=True, tensor_ptd=True,
+                                        segmented_ptd=False, ptd_downscale=1)
+        rgb_raw = cam_data['camera_render_raw']['rgb']   # [env][cam] (H, W, 3) uint8
+        ptd_raw = cam_data['camera_pointcloud_raw']      # [env] {'raw_depths', 'raw_segs', ...}
+
+        env_ptr = self.envs[0]
+        ptd_handles = self.cameras[0][:-1]  # last handle is the render cam
+        assert len(ptd_handles) == num_cam, \
+            f"num_cam({num_cam}) != #ptd cams({len(ptd_handles)})"
+
+        str_dtype = h5py.string_dtype(encoding="utf-8")
+        with h5py.File(f"{sam3d_dir}/cam_data_t{t}.h5", "w") as f:
+            meta = f.create_group("meta")
+            meta.create_dataset("depth_min", data=np.float32(self.cfg["env"]["cam"]["depth_min"]))
+            meta.create_dataset("depth_max", data=np.float32(self.cfg["env"]["cam"]["depth_max"]))
+            meta.create_dataset("pc_voxel_size", data=np.float32(self.pc_voxel_size))
+            meta.create_dataset("pc_bound_option", data=self.pc_bound_option, dtype=str_dtype)
+            # Data cam that produced pc_cam_t{t}.ply (-1 = all cams merged); the dump
+            # itself still stores every cam_{j} group.
+            meta.create_dataset("pc_cam_idx", data=np.int32(self.pc_cam_idx))
+            meta.create_dataset(
+                "target_seg_id",
+                data=np.int32(int(self.task_obj_index[0][t]) + IsaacGymId.OBJECT_START))
+            bound = meta.create_group("pc_bound")
+            for k, v in PC_BOUND_TYPE[self.pc_bound_option].items():
+                bound.create_dataset(k, data=np.asarray(v, dtype=np.float32))
+            seg_meta = meta.create_group("seg_id")
+            seg_meta.create_dataset("robot", data=np.int32(IsaacGymId.ROBOT))
+            seg_meta.create_dataset("table", data=np.int32(IsaacGymId.TABLE))
+            seg_meta.create_dataset("scene", data=np.int32(IsaacGymId.SCENE))
+            seg_meta.create_dataset("object_start", data=np.int32(IsaacGymId.OBJECT_START))
+
+            base = self._robot_base_state[0].detach().cpu().numpy()
+            robot_g = f.create_group("robot")
+            robot_g.create_dataset("base_pos", data=base[:3].astype(np.float32))
+            robot_g.create_dataset("base_quat_xyzw", data=base[3:7].astype(np.float32))
+
+            for j in range(num_cam):
+                rgb = np.asarray(rgb_raw[0][j], dtype=np.uint8)
+                depth = ptd_raw[0]['raw_depths'][j].detach().cpu().numpy().astype(np.float32)
+                seg = ptd_raw[0]['raw_segs'][j].detach().cpu().numpy().astype(np.int32)
+                assert seg.max() < 256, "seg id exceeds uint8 PNG range"
+
+                rgb_file = f"rgb_t{t}_c{j}.png"
+                mask_file = f"mask_t{t}_c{j}.png"
+                iio.imwrite(os.path.join(sam3d_dir, rgb_file), rgb)
+                iio.imwrite(os.path.join(sam3d_dir, mask_file), seg.astype(np.uint8))
+
+                proj = np.asarray(
+                    self.gym.get_camera_proj_matrix(self.sim, env_ptr, ptd_handles[j]),
+                    dtype=np.float32)
+                view = np.asarray(
+                    self.gym.get_camera_view_matrix(self.sim, env_ptr, ptd_handles[j]),
+                    dtype=np.float32)
+                origin = self.gym.get_env_origin(env_ptr)
+
+                cam_g = f.create_group(f"cam_{j}")
+                cam_g.create_dataset("depth", data=depth)  # raw IsaacGym depth (negative = forward)
+                cam_g.create_dataset("proj_matrix", data=proj)
+                cam_g.create_dataset("view_matrix", data=view)
+                cam_g.create_dataset("env_origin",
+                                     data=np.array([origin.x, origin.y, origin.z], dtype=np.float32))
+                cam_g.create_dataset("rgb_file", data=rgb_file, dtype=str_dtype)
+                cam_g.create_dataset("mask_file", data=mask_file, dtype=str_dtype)
+        print(f"[sam3d] saved {sam3d_dir}/cam_data_t{t}.h5 (+ rgb/mask PNGs x {num_cam} cam)")
 
     def gen_pc_from_pykin_robot(self, geom="collision", points=100000, seed=None, link_names=None):
         robot_meshes = []
@@ -546,6 +703,16 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
 
         if not robot_meshes:
             raise ValueError("No robot meshes found for sampling.")
+
+        if self.cam_box_on and (link_names is None or self.cam_box_link in link_names):
+            # Wrist cam-mount box: merged BEFORE the single surface sampling so its
+            # point share is area-proportional and the total count is unchanged
+            # (same as vorm_pipeline robot_pc_from_joints). Pose comes from the last
+            # _update_pykin_robot_state call, i.e. the same qpos as the link meshes.
+            assert self._cam_box_h_mat is not None, \
+                "cam box pose not set; call _update_pykin_robot_state first"
+            robot_meshes.append(trimesh.creation.box(extents=self.cam_box_size,
+                                                     transform=self._cam_box_h_mat))
 
         merged_mesh = trimesh.util.concatenate(robot_meshes)
 
@@ -1125,7 +1292,7 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
                 link_collision = {}
                 if result:
                     for co1, co2 in name:
-                        if co1 not in self.mesh_links:
+                        if co1 not in self.collision_mask_links:
                             continue
                         # if obs_id_map[i][co2] not in self.new_obs_ids[i] and co2 != new_scene_id:
                         #     continue
@@ -1280,9 +1447,37 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
     Your Solution
     """
     def set_task_snapshot(self):
+        t = self.get_task_idx()
+
+        # Per-task data-cam selection for pc_cam. Dedicated RNG streams keyed by
+        # (seed, task_idx): reproducible across re-runs and never touches the
+        # global RNG (which would alter grasp sampling, see make_obs_data note).
+        if self.pc_cam_select == 'random':
+            rng = np.random.default_rng([self.pc_cam_select_seed, t])
+            self.pc_cam_idx = int(rng.integers(self.cfg["env"]["cam"]["num_cam"]))
+        elif self.pc_cam_select == 'all':
+            self.pc_cam_idx = -1
+        else:
+            self.pc_cam_idx = int(self.pc_cam_select)
+
+        # Per-task cam-box draw; inactive tasks keep the box parked far away.
+        if self.cam_box_mode == 'random':
+            rng = np.random.default_rng([self.cam_box_seed, t])
+            self.cam_box_on = bool(rng.random() < self.cam_box_prob)
+        else:
+            self.cam_box_on = self.cam_box_mode == 'on'
+        if self.cam_box_mode != 'off' and not self.cam_box_on:
+            self.pykin_robot_collision.set_transform(name=CAM_BOX_NAME, h_mat=CAM_BOX_PARKED)
+        print(f"[task {t}] pc_cam_idx={self.pc_cam_idx} (-1 = all cams), cam_box={self.cam_box_on}")
+
         # Get pointcloud from IsaacGym
         pc_cams_gym = [self.gen_pc_from_camera(env_idx=i) for i in range(self.num_envs)]
-        
+
+        # SAM-3D dump at the same sim/camera state as the snapshot above, so the
+        # offline reconstruction can be verified against ply/pc_cam_t{idx}.ply.
+        if self.save_sam3d:
+            self.save_sam3d_data()
+
         # Get task_cand_obj_index, valid_obj_index in old_id (Pykin) manner # TODO: rename Pykin old_id manner, should be asset_config manner?
         task_cand_obj_index = []
         valid_obj_index = [] # only keep task candidate objects that are visible in camera 
@@ -1358,7 +1553,9 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
                
     def compute_visibility(self):
         """
-        Per-object / scene visibility (occlusion ratio) w.r.t. the first data camera.
+        Per-object / scene visibility (occlusion ratio) w.r.t. the data camera that
+        produced pc_cam (self.pc_cam_idx; falls back to camera 0 when pc_cam merges
+        all cams), so visibility stays consistent with the saved point cloud.
 
         Objects:
             visibility[j] = (seg pixels of obj j in the full scene)
@@ -1378,19 +1575,20 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
         physics step), so restoring the root state afterwards is exact.
         """
         t = self.get_task_idx()
+        vis_cam = self.pc_cam_idx if self.pc_cam_idx >= 0 else 0
         stage_offset_np = np.asarray(self.visibility_stage_offset, dtype=np.float64)
         stage_offset = torch.tensor(self.visibility_stage_offset,
                                     device=self._root_state.device,
                                     dtype=self._root_state.dtype)
 
-        # Numerator: current scene as-is (camera 0 segmentation)
+        # Numerator: current scene as-is (selected data cam segmentation)
         _, scene_seg_buf = self.get_camera_image(rgb=False, seg=True)
 
         saved_root = self._root_state.clone()
         visibility = []
         for i in range(self.num_envs):
             candidates = sorted(self.task_cand_obj_index[i][t])  # old_id (Pykin)
-            scene_seg = scene_seg_buf[i][0]
+            scene_seg = scene_seg_buf[i][vis_cam]
             plt.imsave(f"{self.obs_dir}/visibility/seg_t{t}_env{i}_full.png",
                        scene_seg[..., 0], vmin=0, vmax=IsaacGymId.OBJECT_START + self.num_objs)
             plt.imsave(f"{self.obs_dir}/visibility/seg_t{t}_env{i}_scene_visible.png",
@@ -1414,16 +1612,16 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
                     self.sim, gymtorch.unwrap_tensor(self._root_state),
                     gymtorch.unwrap_tensor(obj_idx), len(obj_idx))
 
-                # 2) move camera 0 by the same offset (identical relative pose)
-                cam_pose = np.asarray(self.task_camera_init_state[i][t][0], dtype=np.float64)
+                # 2) move the selected cam by the same offset (identical relative pose)
+                cam_pose = np.asarray(self.task_camera_init_state[i][t][vis_cam], dtype=np.float64)
                 eye = cam_pose[:3] + stage_offset_np
                 target = cam_pose[3:6] + stage_offset_np
-                self.gym.set_camera_location(self.cameras[i][0], self.envs[i],
+                self.gym.set_camera_location(self.cameras[i][vis_cam], self.envs[i],
                                              gymapi.Vec3(*eye), gymapi.Vec3(*target))
 
                 # 3) solo capture with the same path as the numerator -> denominator
                 _, solo_seg_buf = self.get_camera_image(rgb=False, seg=True)
-                solo_seg = solo_seg_buf[i][0]
+                solo_seg = solo_seg_buf[i][vis_cam]
                 denom = int((solo_seg == j + IsaacGymId.OBJECT_START).sum())
                 env_vis[j] = min(numer / denom, 1.0) if denom > 0 else 0.0
                 counts[j] = (numer, denom)
@@ -1455,9 +1653,9 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
             self.gym.set_actor_root_state_tensor_indexed(
                 self.sim, gymtorch.unwrap_tensor(self._root_state),
                 gymtorch.unwrap_tensor(all_obj_idx), len(all_obj_idx))
-            self.reset_cam()  # camera 0 back to its task pose
+            self.reset_cam()  # all cams back to their task poses
             _, solo_seg_buf = self.get_camera_image(rgb=False, seg=True)
-            solo_seg = solo_seg_buf[i][0]
+            solo_seg = solo_seg_buf[i][vis_cam]
             denom_scene = int((solo_seg == IsaacGymId.SCENE).sum())
             env_vis['scene'] = min(numer_scene / denom_scene, 1.0) if denom_scene > 0 else 0.0
             counts['scene'] = (numer_scene, denom_scene)
@@ -1706,7 +1904,7 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
                 frame_id=torch.tensor(frame_ids, dtype=torch.int64),
                 base_mask=torch.tensor(base_masks, dtype=torch.bool),
                 scene=torch.tensor(scene, dtype=torch.int64),
-                edge_index=torch.tensor(edge_index, dtype=torch.int64).reshape(2, -1),
+                edge_index=torch.tensor(edge_index, dtype=torch.int64).t().contiguous(),   # 2026-11-28: was .reshape(2, -1), which flattened the [src, trg] pairs (scrambled graph; eval.py un-scrambles old .pt files)
                 edge_attr=torch.tensor(edge_attr, dtype=torch.float32),
                 blocking_mask=torch.tensor(blocking_mask, dtype=torch.bool),
                 IK_labels=IK_labels, F_labels=F_labels, GO_labels=GO_labels))
@@ -1831,6 +2029,14 @@ class FetchMeshCuroboGO(FetchPointCloudBase, FetchSolutionBase):
             f.create_dataset("pc_robot", data=np.asarray(obs_data['pc_robot'], dtype=str_dtype))
             f.create_dataset("target", data=np.asarray(obs_data['target'], dtype=np.int32))
             f.create_dataset("obs_ids", data=np.asarray(obs_data['obs_ids'], dtype=np.int32))
+            # Data cam that produced pc_cam_t{t}.ply (-1 = all data cams merged)
+            f.create_dataset("pc_cam_idx", data=np.int32(self.pc_cam_idx))
+            # Wrist cam-mount box state for this task; spec attrs allow readers
+            # (e.g. eval.py urdf-mode prediction) to rebuild the identical box.
+            cam_box_ds = f.create_dataset("cam_box", data=np.bool8(self.cam_box_on))
+            cam_box_ds.attrs["link"] = self.cam_box_link
+            cam_box_ds.attrs["xyz"] = self.cam_box_xyz.astype(np.float32)
+            cam_box_ds.attrs["size"] = self.cam_box_size.astype(np.float32)
             # Per-link collision over ALL registered robot collision links;
             # link_names[k] is the link of column link_collision[:, k].
             f.create_dataset("link_collision", data=np.asarray(obs_data['link_collision'], dtype=np.bool8))

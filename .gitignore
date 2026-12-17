@@ -23,8 +23,10 @@ InfiniGym/runs/
 InfiniGym/videos/
 InfiniGym/scene_images/
 InfiniGym/sim_*/
+InfiniGym/results/
 scene_images/
 logs/
+logs_eval/
 
 scripts
 plot_pr_curve.py

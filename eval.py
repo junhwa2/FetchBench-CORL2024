@@ -4,6 +4,7 @@
 # python eval.py --obstruction_root asset_release_v1.1/Obstruction_mini_1/benchmark_eval --method cbn --robot_to_model_t -0.7 0.0 -0.1
 # python eval.py --obstruction_root asset_release_v1.1/Obstruction_mini_1/benchmark_eval --method scn
 # python eval.py --obstruction_root asset_release_v1.1/Obstruction_mini_1/benchmark_eval --method scn --robot_to_model_t -0.7 0.0 -0.1
+# python eval.py --obstruction_root asset_release_v1.4/Obstruction_sam3d_test --method sam3d --sam3d_root asset_release_v1.4/Obstruction_sam3d_test/sam3d_recon
 import argparse
 import csv
 import json
@@ -67,6 +68,30 @@ try:
     from policy.collision_checker_custom import CabinetSceneCollisionChecker, NNSceneCollisionChecker
 except ImportError:
     Robot = CabinetSceneCollisionChecker = NNSceneCollisionChecker = None
+
+# Wrist camera-mount box: name of the extra collision object in the urdf-mode
+# robot manager. Mirrors the GT generator (fetch_mesh_curobo_go.py CAM_BOX_NAME);
+# spec (link/xyz/size) is read from each h5's `cam_box` dataset attrs.
+CAM_BOX_NAME = "cam_box"
+
+
+def _read_cam_box(f: h5py.File) -> Optional[Dict[str, np.ndarray]]:
+    """Return {'link', 'xyz', 'size'} when this task was generated with the wrist
+    cam box on, else None (box off or legacy h5 without the dataset)."""
+    if "cam_box" not in f:
+        return None
+    if not bool(np.asarray(f["cam_box"])[()]):
+        return None
+    attrs = f["cam_box"].attrs
+    link = attrs["link"]
+    if isinstance(link, (bytes, np.bytes_)):
+        link = link.decode("utf-8")
+    return {
+        "link": str(link),
+        "xyz": np.asarray(attrs["xyz"], dtype=np.float64),
+        "size": np.asarray(attrs["size"], dtype=np.float64),
+    }
+
 
 def _pred_out_path(log_dir: Path, root: Path, h5_path: Path) -> Path:
     """Mirror the input scene hierarchy under log_dir: e.g.
@@ -257,9 +282,25 @@ def build_fcl_arrays(
     visualize: bool = False,
     robot_geom: str = "urdf",
     threshold: float = 0.5,
+    world_geom: str = "mc",
+    sam3d_root: Optional[Path] = None,
 ) -> Tuple[ArrayTriple, ArrayTriple]:
+    """world_geom selects the scene representation fed to FCL: marching-cubes
+    surface meshes (mc), CabiNet-style occupancy maps materialized as 1-pitch
+    box-union meshes (occ), or SAM-3D reconstructed objects + pc_cam scene
+    (sam3d, needs sam3d_root). Robot side and checking are identical for
+    all. sam3d reads demo_fetchbench_sam3d.py's eval-ready pc_cam_sam3d_t*.ply
+    (already downsampled to pc_voxel_size + scene-merged, same schema as pc_cam)
+    and meshes it with the same build_pykin_world_from_ply as mc — no data prep
+    here. The offline recon wall time recorded per task
+    (recon_time_t*.json) is added to the cache-miss row's collision_time — the
+    same place mc meshing time lands."""
     if robot_geom not in ("urdf", "pc"):
         raise ValueError(f"Unknown robot_geom: {robot_geom!r} (expected 'urdf' or 'pc')")
+    if world_geom not in ("mc", "occ", "sam3d"):
+        raise ValueError(f"Unknown world_geom: {world_geom!r} (expected 'mc', 'occ' or 'sam3d')")
+    if world_geom == "sam3d" and sam3d_root is None:
+        raise ValueError("world_geom='sam3d' requires sam3d_root")
     root = Path(obstruction_root).resolve()
     h5_files = sorted(root.rglob("obstruction_data_t*.h5"))
     if not h5_files:
@@ -312,6 +353,22 @@ def build_fcl_arrays(
                 v.decode("utf-8") if isinstance(v, (bytes, np.bytes_)) else str(v)
                 for v in np.asarray(f["pc_robot"])
             ]
+            cam_box = _read_cam_box(f)
+
+        # GT for this task was generated with the wrist cam-mount box attached, so
+        # the urdf-mode prediction robot gets the identical box (per-task spec from
+        # the h5). In pc mode the box surface points are already in pc_robot ply.
+        cam_box_T = None
+        if robot_geom == "urdf":
+            if cam_box is not None:
+                # add_object replaces an existing entry, so per-task size changes are safe
+                pykin_robot_collision_urdf.add_object(
+                    name=CAM_BOX_NAME, gtype="box",
+                    gparam=tuple(cam_box["size"]), h_mat=np.eye(4))
+                cam_box_T = np.eye(4)
+                cam_box_T[:3, 3] = cam_box["xyz"]
+            elif CAM_BOX_NAME in pykin_robot_collision_urdf._objs:
+                pykin_robot_collision_urdf.remove_object(CAM_BOX_NAME)
 
         collision_pred = np.zeros_like(collision_label, dtype=np.float32)
         collision_time = np.zeros(len(qpos), dtype=np.float32)
@@ -329,6 +386,11 @@ def build_fcl_arrays(
                 for link, info in pykin_robot.info[pykin_robot_collision_urdf.geom].items():
                     if link in pykin_robot_collision_urdf._objs:
                         pykin_robot_collision_urdf.set_transform(name=link, h_mat=info[3])
+                if cam_box is not None:
+                    # T_base_box = FK(link) @ T_xyz, same formula as the GT generator
+                    link_h = np.asarray(pykin_robot.forward_kin(q)[cam_box["link"]].h_mat)
+                    pykin_robot_collision_urdf.set_transform(
+                        name=CAM_BOX_NAME, h_mat=link_h @ cam_box_T)
                 pykin_robot_collision = pykin_robot_collision_urdf
             else:  # pc
                 # pc_robot ply is unique per row (per-qpos rendered surface), so
@@ -338,18 +400,40 @@ def build_fcl_arrays(
                     (scene_dir / pc_robot_rel).resolve(), pitch
                 )
 
+            # sam3d: the offline recon wall time (sidecar) lands on the
+            # cache-miss row, mirroring how mc meshing time lands there.
+            recon_extra_s = 0.0
             cache_key = str((scene_dir / pc_cam_rel).resolve())
             if cache_key not in world_cache:
-                world_cache[cache_key] = build_pykin_world_from_ply(Path(cache_key), pitch)
+                if world_geom == "sam3d":
+                    eval_ply, recon_time_json = _sam3d_recon_paths(
+                        h5_path, root, sam3d_root)
+                    if not eval_ply.is_file():
+                        raise FileNotFoundError(
+                            f"SAM-3D eval ply missing: {eval_ply} "
+                            f"(run demo_fetchbench_sam3d.py first)")
+                    # eval ply is already downsampled + scene-merged with pc_cam's
+                    # schema, so the mc builder meshes it verbatim
+                    world_cache[cache_key] = build_pykin_world_from_ply(eval_ply, pitch)
+                    if not recon_time_json.is_file():
+                        raise FileNotFoundError(
+                            f"recon timing sidecar missing: {recon_time_json} "
+                            f"(re-run demo_fetchbench_sam3d.py to regenerate)")
+                    with recon_time_json.open() as jf:
+                        recon_extra_s = float(json.load(jf)["total_s"])
+                else:
+                    world_builder = (build_pykin_world_from_ply if world_geom == "mc"
+                                     else build_occ_world_from_ply)
+                    world_cache[cache_key] = world_builder(Path(cache_key), pitch)
             pykin_world_collision, world_mesh_map, world_color_map = world_cache[cache_key]
 
             if len(pykin_robot_collision._objs) == 0:
                 # pc mode with empty/sparse robot ply: no collidable robot geometry
-                collision_time[i] = time() - t0
+                collision_time[i] = time() - t0 + recon_extra_s
                 continue
 
             result, names = pykin_robot_collision.in_collision_other(pykin_world_collision, return_names=True)
-            collision_time[i] = time() - t0
+            collision_time[i] = time() - t0 + recon_extra_s
 
             if result:
                 for _, world_name in names:
@@ -426,6 +510,84 @@ def build_fcl_arrays(
     c_result = pad_and_concat(all_c_labels, all_c_preds, all_c_times, all_c_cats, all_c_tidx)
     f_result = pad_and_concat(all_f_labels, all_f_preds, all_f_times, all_f_cats, all_f_tidx)
     return c_result, f_result
+
+
+def _voxel_centers(vg: "o3d.geometry.VoxelGrid") -> np.ndarray:
+    """World-frame centers of all occupied voxels of an Open3D VoxelGrid."""
+    voxels = vg.get_voxels()
+    if not voxels:
+        return np.zeros((0, 3), dtype=np.float64)
+    idx = np.asarray([v.grid_index for v in voxels], dtype=np.float64)
+    return np.asarray(vg.origin, dtype=np.float64) + (idx + 0.5) * vg.voxel_size
+
+
+def build_occ_world_from_ply(
+    ply_path: Path,
+    pitch: float,
+) -> Tuple[CollisionManager, Dict[int, trimesh.Trimesh], Dict[int, np.ndarray]]:
+    """Occupancy-map world (CabiNet-style): per object id, voxelize the points
+    with Open3D at `pitch` and materialize the occupied cells as a box-union
+    trimesh registered in a pykin/FCL CollisionManager. Drop-in replacement for
+    build_pykin_world_from_ply (same return contract), so build_fcl_arrays can
+    swap the world representation while robot and checking stay identical."""
+    pcd = o3d.t.io.read_point_cloud(str(ply_path))
+    if "positions" not in pcd.point:
+        raise ValueError(f"positions not found in point cloud: {ply_path}")
+    if "id" not in pcd.point:
+        raise ValueError(f"id not found in point cloud: {ply_path}")
+
+    xyz = pcd.point["positions"].numpy().astype(np.float32)
+    rgb = pcd.point["colors"].numpy().astype(np.float64) if "colors" in pcd.point else np.zeros((xyz.shape[0], 3), dtype=np.float64)
+    if rgb.size > 0 and rgb.max() <= 1.0:
+        rgb = rgb * 255.0
+    pid = pcd.point["id"].numpy().astype(np.int32).reshape(-1)
+
+    world_collision = CollisionManager()
+    mesh_map: Dict[int, trimesh.Trimesh] = {}
+    color_map: Dict[int, np.ndarray] = {}
+    h_mat = Transform().h_mat
+
+    for obj_id in np.unique(pid):
+        obj_id = int(obj_id)
+        pts = xyz[pid == obj_id]
+        if pts.shape[0] < 4:
+            continue
+        try:
+            vg = o3d.geometry.VoxelGrid.create_from_point_cloud(
+                o3d.geometry.PointCloud(
+                    o3d.utility.Vector3dVector(pts.astype(np.float64))),
+                voxel_size=pitch)
+            mesh = trimesh.voxel.ops.multibox(_voxel_centers(vg), pitch=pitch)
+            world_collision.add_object(name=str(obj_id), gtype="mesh", gparam=mesh, h_mat=h_mat)
+            mesh_map[obj_id] = mesh
+            obj_rgb = rgb[pid == obj_id]
+            if obj_rgb.shape[0] > 0:
+                color_map[obj_id] = np.clip(np.mean(obj_rgb, axis=0), 0.0, 255.0)
+        except Exception as exc:
+            print(f"[WARN] Failed voxel-box conversion for id={obj_id} at {ply_path}: {exc}")
+
+    return world_collision, mesh_map, color_map
+
+
+def _sam3d_recon_paths(h5_path: Path, scan_root: Path, recon_root: Path) -> Tuple[Path, Path]:
+    """Recon outputs for a task h5 under demo_fetchbench_sam3d.py's out_root
+    layout <recon_root>/<split>/<Category>/<Scene>/: the eval-ready world ply
+    (pc_cam_sam3d_t{t}.ply — recon objects downsampled to pc_voxel_size + pc_cam
+    scene, same schema/new_id as pc_cam) and the recon timing sidecar
+    (recon_time_t{t}.json)."""
+    t_idx = _t_index(h5_path)
+    d = recon_root / scan_root.name / h5_path.parent.relative_to(scan_root)
+    return d / f"pc_cam_sam3d_t{t_idx}.ply", d / f"recon_time_t{t_idx}.json"
+
+
+def _sum_sam3d_recon_time(scan_root: Path, recon_root: Path) -> float:
+    """Total offline recon wall time (sidecar total_s) over all task h5s."""
+    total = 0.0
+    for h5_path in sorted(scan_root.rglob("obstruction_data_t*.h5")):
+        _, sidecar = _sam3d_recon_paths(h5_path, scan_root, recon_root)
+        with sidecar.open() as f:
+            total += float(json.load(f)["total_s"])
+    return total
 
 
 def estimate_robot_to_model_t(
@@ -762,6 +924,22 @@ def build_scn_arrays(
     )
 
 
+def _unscramble_grn_edges(data):
+    """2026-11-28: GO make_grn_data built edge_index with torch.tensor(pairs).reshape(2, -1), which flattens the [src, trg]
+    pair list row-major instead of transposing it, so edge_index[0]/[1] are not (src, trg) (symptom: 'self-loop' edges with
+    blocking_mask False have src != trg). The E pairs are still recoverable: pairs = ei.reshape(-1).reshape(E, 2); ei = pairs.T.
+    Only applied when the stored graph is detected as scrambled, so correctly generated .pt files pass through unchanged."""
+    ei = data.edge_index
+    bm = data.blocking_mask.bool()
+    if ei.numel() == 0 or bool(((ei[0] == ei[1]) | bm).all()):
+        return data            # every non-blocking edge is a true self-loop -> already consistent
+    E = ei.shape[1]
+    fixed = ei.reshape(-1).reshape(E, 2).t().contiguous()
+    assert bool(((fixed[0] == fixed[1]) | bm).all()), "edge_index neither consistent nor the known reshape(2,-1) scramble"
+    data.edge_index = fixed
+    return data
+
+
 def build_grn_arrays(
     obstruction_root: str,
     log_dir: Optional[Path],
@@ -801,6 +979,7 @@ def build_grn_arrays(
             grn_gtype = np.asarray(f["grn_gtype"], dtype=np.int32).reshape(-1)
 
         scene_data, _ = torch.load(pt_path, weights_only=False)
+        scene_data = _unscramble_grn_edges(scene_data)   # see helper: GO .pt edge_index is stored scrambled
         t0 = time()
         with torch.no_grad():
             batch = scene_data.to(device)
@@ -948,11 +1127,17 @@ def main() -> None:
     parser.add_argument("--threshold", type=float, default=0.5,
                         help="Decision threshold for binarizing float predictions in "
                              "accuracy/precision/recall/f1 metrics. AP uses the raw scores. Default: 0.5.")
-    parser.add_argument("--method", type=str, default="fcl", choices=["fcl", "grn", "cbn", "scn"])
+    parser.add_argument("--method", type=str, default="fcl", choices=["fcl", "grn", "cbn", "scn", "occ", "sam3d"])
     parser.add_argument("--pitch", type=float, default=0.015)
+    parser.add_argument("--sam3d_root", type=str, default=None,
+                        help="sam3d only: root of the demo_fetchbench_sam3d.py output tree "
+                             "(default: <obstruction_root>/sam3d_recon; the split folder "
+                             "is appended when locating pc_cam_sam3d_t*.ply). Objects are "
+                             "already downsampled to pc_voxel_size by the demo script.")
     parser.add_argument("--robot_geom", type=str, default="urdf", choices=["urdf", "pc"],
-                        help="fcl only: define the robot collision model from URDF+FK (urdf, default) "
-                             "or from per-row pc_robot ply via marching cubes (pc).")
+                        help="fcl/occ only: define the robot collision model from URDF+FK (urdf, default) "
+                             "or from per-row pc_robot ply via marching cubes (pc). fcl and occ differ "
+                             "only in the world representation (mc mesh vs occupancy voxel boxes).")
     parser.add_argument("--exclude-scene", dest="exclude_scene",
                         action="store_true", default=False,
                         help="Exclude the trailing scene-aggregate visibility element from "
@@ -963,10 +1148,10 @@ def main() -> None:
                              "If omitted, it is auto-fit from the ply point distribution.")
     args = parser.parse_args()
 
-    # method_str labels CSV rows and log_dir; fcl gets robot_geom and pitch baked in
-    # so the two robot collision modes (urdf vs pc) are easy to compare in logs.
-    if args.method == "fcl":
-        method_str = f"fcl_{args.robot_geom}_{args.pitch}"
+    # method_str labels CSV rows and log_dir; fcl/occ/sam3d get robot_geom and pitch
+    # baked in so the two robot collision modes (urdf vs pc) are easy to compare in logs.
+    if args.method in ("fcl", "occ", "sam3d"):
+        method_str = f"{args.method}_{args.robot_geom}_{args.pitch}"
     else:
         method_str = args.method
 
@@ -997,6 +1182,7 @@ def main() -> None:
 
     c_result: Optional[ArrayTriple] = None
     resolved_robot_to_model_t: Optional[Tuple[float, float, float]] = None
+    sam3d_root: Optional[Path] = None
 
     build_wall_start = time()
     if args.method == "fcl":
@@ -1004,6 +1190,25 @@ def main() -> None:
             scan_root, args.pitch, pred_dir,
             visualize=args.visualize, robot_geom=args.robot_geom,
             threshold=args.threshold,
+        )
+    elif args.method == "occ":
+        c_result, f_result = build_fcl_arrays(
+            scan_root, args.pitch, pred_dir,
+            visualize=args.visualize, robot_geom=args.robot_geom,
+            threshold=args.threshold, world_geom="occ",
+        )
+    elif args.method == "sam3d":
+        sam3d_root = (Path(args.sam3d_root) if args.sam3d_root
+                            else root_path / "sam3d_recon").resolve()
+        if not sam3d_root.is_dir():
+            raise FileNotFoundError(
+                f"sam3d recon root not found: {sam3d_root} "
+                f"(run demo_fetchbench_sam3d.py first, or pass --sam3d_root)")
+        c_result, f_result = build_fcl_arrays(
+            scan_root, args.pitch, pred_dir,
+            visualize=args.visualize, robot_geom=args.robot_geom,
+            threshold=args.threshold, world_geom="sam3d",
+            sam3d_root=sam3d_root,
         )
     elif args.method == "grn":
         c_result, f_result = build_grn_arrays(scan_root, pred_dir)
@@ -1023,16 +1228,29 @@ def main() -> None:
         raise ValueError(f"Unknown method: {args.method}")
     build_wall_sec = time() - build_wall_start
 
+    # sam3d: fold the offline recon wall time (recorded per task by
+    # demo_fetchbench_sam3d.py) into the wall_per_* averages so they reflect
+    # the full observation->prediction cost; eval_total_time_sec in timing.json
+    # stays eval-only, with the recon share reported separately.
+    offline_recon_sec: Optional[float] = None
+    total_wall_sec = build_wall_sec
+    if args.method == "sam3d":
+        offline_recon_sec = _sum_sam3d_recon_time(
+            Path(scan_root).resolve(), sam3d_root)
+        total_wall_sec += offline_recon_sec
+        print(f"[INFO] offline SAM-3D recon time: {offline_recon_sec:.3f}s "
+              f"(included in wall_per_* below)")
+
     # Wall-time averages for collision_metrics.csv. Prediction here is
     # row-by-row (no batching), so wall_per_batch stays blank.
     num_scenes = len(sorted(Path(scan_root).rglob("obstruction_data_t*.h5")))
     num_rows = int(f_result[0].shape[0])
     timing = {
-        "wall_per_scene": build_wall_sec / num_scenes if num_scenes else None,
+        "wall_per_scene": total_wall_sec / num_scenes if num_scenes else None,
         "wall_per_batch": None,
-        "wall_per_row": build_wall_sec / num_rows if num_rows else None,
+        "wall_per_row": total_wall_sec / num_rows if num_rows else None,
     }
-    print(f"[INFO] build wall time: {build_wall_sec:.3f}s over {num_scenes} scenes / "
+    print(f"[INFO] build wall time: {total_wall_sec:.3f}s over {num_scenes} scenes / "
           f"{num_rows} rows")
 
     # config.json is written after the build so it can record the resolved
@@ -1047,6 +1265,9 @@ def main() -> None:
                 list(resolved_robot_to_model_t)
                 if resolved_robot_to_model_t is not None else None
             ),
+            "resolved_sam3d_root": (
+                str(sam3d_root) if sam3d_root is not None else None
+            ),
         }
         with (log_dir / "config.json").open("w", encoding="utf-8") as f:
             json.dump(config_record, f, indent=2, ensure_ascii=False)
@@ -1056,6 +1277,7 @@ def main() -> None:
         # is re-run on this log_dir later.
         timing_record = {
             "eval_total_time_sec": build_wall_sec,
+            "offline_recon_time_sec": offline_recon_sec,
             "num_h5_files": num_scenes,
             "num_chunks": None,
             "num_rows": num_rows,

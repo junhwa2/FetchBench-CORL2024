@@ -2,7 +2,7 @@
 # python isaacgymenvs/eval.py task=FetchMeshCuroboPtdCGNBeta scene=benchmark_eval/RigidObjDesk_0
 
 import hydra
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, OmegaConf, open_dict
 
 import logging
 import os
@@ -70,7 +70,12 @@ def launch_eval_hydra(cfg: DictConfig):
     # print_dict(cfg_dict)
 
     experiment_name = f'{cfg.scene.name}_{cfg.task.name}_{cfg.task.prefix}_{time_str}'
-    experiment_dir = os.path.join('runs', experiment_name)
+    # result_dir='' keeps the legacy ./runs ./videos layout; otherwise
+    # <result_dir>/runs/<exp> and <result_dir>/videos/<exp> (task gets runs_root)
+    result_dir = str(cfg.get('result_dir', '') or '') or '.'
+    runs_dir = os.path.join(result_dir, 'runs')
+    videos_dir = os.path.join(result_dir, 'videos')
+    experiment_dir = os.path.join(runs_dir, experiment_name)
     os.makedirs(experiment_dir, exist_ok=True)
     with open(os.path.join(experiment_dir, 'config.yaml'), 'w') as f:
         f.write(OmegaConf.to_yaml(cfg))
@@ -87,6 +92,8 @@ def launch_eval_hydra(cfg: DictConfig):
     # Load Eval Env Set
     cfg.task.task.scene_config_path = cfg.scene.scene_list
     cfg.task.experiment_name = experiment_name
+    with open_dict(cfg.task):          # task cfg is struct-locked; runs_root is a new key
+        cfg.task.runs_root = runs_dir
 
     # Create Vectorized Env
     vec_env = isaacgymenvs.make(
@@ -123,11 +130,11 @@ def launch_eval_hydra(cfg: DictConfig):
         res['extra'] = log
         results.append(res)
 
-        log_videos(f'./videos/{experiment_name}', i, rgb, fps=24)
+        log_videos(os.path.join(videos_dir, experiment_name), i, rgb, fps=24)
         # log_first_frame(f'./scene_images/{experiment_name}', i, rgb)
 
     # Log Results
-    log_results(f'./runs/{experiment_name}', results)
+    log_results(experiment_dir, results)
 
     vec_env.exit()
     exit()

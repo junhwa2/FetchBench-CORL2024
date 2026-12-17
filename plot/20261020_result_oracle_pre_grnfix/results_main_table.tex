@@ -1,0 +1,39 @@
+% requires \usepackage{booktabs} and \usepackage{multirow}. P/R/F1: fixed-threshold (0.5) operating point. AP: threshold-free ranking; $^\dagger$ = binary baseline (operating-point value, not ranking). bold = VORM (ours); underline = best per column (min for Time). Analytic baselines at their per-task oracle (best-F1) pitch.
+\begin{table*}[t]
+\centering
+\caption{Main results for the Obstruction and Feasibility tasks.}
+\label{tab:main}
+\begin{tabular}{l cccc cccc c}
+\toprule
+\multirow{2}{*}{Method} & \multicolumn{4}{c}{Obstruction} & \multicolumn{4}{c}{Feasibility} & \multirow{2}{*}{Time (s/b)} \\
+\cmidrule(lr){2-5}\cmidrule(lr){6-9}
+ & P & R & F1 & AP & P & R & F1 & AP & \\
+\midrule
+\textbf{VORM (ours)} & \textbf{\underline{0.946}} & \textbf{0.886} & \textbf{\underline{0.915}} & \textbf{\underline{0.975}} & \textbf{0.910} & \textbf{\underline{0.974}} & \textbf{\underline{0.941}} & \textbf{\underline{0.985}} & \textbf{0.305} \\
+MC+FCL & 0.916 & 0.896 & 0.906 & 0.830$^\dagger$ & 0.961 & 0.846 & 0.900 & 0.849$^\dagger$ & 0.431 \\
+OM+FCL & 0.856 & \underline{0.915} & 0.884 & 0.791$^\dagger$ & \underline{0.968} & 0.721 & 0.827 & 0.764$^\dagger$ & 0.665 \\
+SAM3D+FCL & 0.779 & 0.908 & 0.839 & 0.716$^\dagger$ & 0.962 & 0.572 & 0.718 & 0.652$^\dagger$ & 117.800 \\
+GRN & 0.450 & 0.243 & 0.315 & 0.213 & 0.307 & 0.385 & 0.342 & 0.319 & \underline{0.007} \\
+CabiNet & -- & -- & -- & -- & 0.413 & 0.220 & 0.287 & 0.276 & 0.015 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\caption{Obstruction prevalence-matched F1 (each bin resampled to a common target prevalence; 10-seed mean) across object occlusion quartiles (occlusion = 1 - visibility; Q1--Q4 = 0--.25, .25--.5, .5--.75, .75--1) and clutter levels; analytic baselines at their obstruction oracle pitch.}
+\label{tab:breakdown}
+\begin{tabular}{l cccc ccc}
+\toprule
+\multirow{2}{*}{Method} & \multicolumn{4}{c}{Occlusion quartile} & \multicolumn{3}{c}{Clutter} \\
+\cmidrule(lr){2-5}\cmidrule(lr){6-8}
+ & Q1 & Q2 & Q3 & Q4 & Low & Mid & High \\
+\midrule
+\textbf{VORM (ours)} & \textbf{\underline{0.926}} & \textbf{\underline{0.909}} & \textbf{\underline{0.876}} & \textbf{\underline{0.821}} & \textbf{\underline{0.931}} & \textbf{\underline{0.918}} & \textbf{\underline{0.906}} \\
+MC+FCL & 0.926 & 0.891 & 0.816 & 0.629 & 0.918 & 0.908 & 0.900 \\
+OM+FCL & 0.896 & 0.874 & 0.818 & 0.666 & 0.897 & 0.886 & 0.878 \\
+SAM3D+FCL & 0.857 & 0.820 & 0.756 & 0.620 & 0.863 & 0.842 & 0.824 \\
+GRN & 0.309 & 0.330 & 0.337 & 0.318 & 0.314 & 0.321 & 0.310 \\
+\bottomrule
+\end{tabular}
+\end{table*}

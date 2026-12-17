@@ -1,0 +1,38 @@
+{
+  "run_id": "20261125_153619_occ_urdf_0.03_merged",
+  "timestamp": "2026-11-25T15:36:54",
+  "argv": [
+    "eval.py",
+    "--obstruction_root",
+    "logs/.mirror_smoke_occ_urdf_0.03/Desk",
+    "--split",
+    "benchmark_eval",
+    "--method",
+    "occ",
+    "--threshold",
+    "0.5",
+    "--robot_geom",
+    "urdf",
+    "--pitch",
+    "0.03"
+  ],
+  "args": {
+    "obstruction_root": "logs",
+    "split": "benchmark_eval",
+    "no_save": false,
+    "t_ratio": "111",
+    "threshold": 0.5,
+    "method": "occ",
+    "pitch": 0.03,
+    "sam3d_root": null,
+    "robot_geom": "urdf",
+    "exclude_scene": false,
+    "visualize": false,
+    "robot_to_model_t": null
+  },
+  "resolved_robot_to_model_t": null,
+  "resolved_sam3d_root": null,
+  "merged_from_chunks": [
+    "20261125_153622_occ_urdf_0.03"
+  ]
+}

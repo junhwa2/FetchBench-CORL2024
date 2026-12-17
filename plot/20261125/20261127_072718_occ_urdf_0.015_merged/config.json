@@ -1,0 +1,50 @@
+{
+  "run_id": "20261127_072718_occ_urdf_0.015_merged",
+  "timestamp": "2026-11-27T07:29:32",
+  "argv": [
+    "eval.py",
+    "--obstruction_root",
+    "logs/.mirror_20261125_occ_urdf_0.015/CellShelfDesk",
+    "--split",
+    "benchmark_eval",
+    "--method",
+    "occ",
+    "--threshold",
+    "0.5",
+    "--robot_geom",
+    "urdf",
+    "--pitch",
+    "0.015"
+  ],
+  "args": {
+    "obstruction_root": "logs",
+    "split": "benchmark_eval",
+    "no_save": false,
+    "t_ratio": "111",
+    "threshold": 0.5,
+    "method": "occ",
+    "pitch": 0.015,
+    "sam3d_root": null,
+    "robot_geom": "urdf",
+    "exclude_scene": false,
+    "visualize": false,
+    "robot_to_model_t": null
+  },
+  "resolved_robot_to_model_t": null,
+  "resolved_sam3d_root": null,
+  "merged_from_chunks": [
+    "20261127_072721_occ_urdf_0.015",
+    "20261127_072936_occ_urdf_0.015",
+    "20261127_073013_occ_urdf_0.015",
+    "20261127_073203_occ_urdf_0.015",
+    "20261127_073300_occ_urdf_0.015",
+    "20261127_073410_occ_urdf_0.015",
+    "20261127_073541_occ_urdf_0.015",
+    "20261127_073637_occ_urdf_0.015",
+    "20261127_073843_occ_urdf_0.015",
+    "20261127_074019_occ_urdf_0.015",
+    "20261127_074150_occ_urdf_0.015",
+    "20261127_074244_occ_urdf_0.015",
+    "20261127_074332_occ_urdf_0.015"
+  ]
+}

@@ -92,10 +92,16 @@ class FetchPointCloudBase(FetchBase):
 
         return seg_pts
 
-    def filter_pointcloud(self, tensor_ptd, convert_robot_base=True):
+    def filter_pointcloud(self, tensor_ptd, convert_robot_base=True, cam_indices=None):
+        # cam_indices: optional list of data-camera indices to keep (None = all cams, legacy)
         seg_pts = []
         for i in range(self.num_envs):
             pts, seg = tensor_ptd[i]['pts'], tensor_ptd[i]['seg']
+            if cam_indices is not None:
+                assert all(0 <= c < len(pts) for c in cam_indices), \
+                    f"cam_indices {cam_indices} out of range for {len(pts)} data cams"
+                pts = [pts[c] for c in cam_indices]
+                seg = [seg[c] for c in cam_indices]
             pts = torch.concat(pts, dim=0)
             seg = torch.concat(seg, dim=0)
             if convert_robot_base:
@@ -106,7 +112,7 @@ class FetchPointCloudBase(FetchBase):
 
     def get_camera_data(self, numpy_rgb=False, numpy_seg=False, numpy_depth=False,
                         tensor_ptd=False, ptd_in_robot_base=False, segmented_ptd=True,
-                        ptd_downscale=1):
+                        ptd_downscale=1, ptd_cam_indices=None):
 
         cam_data = {}
         self.gym.fetch_results(self.sim, True)
@@ -126,7 +132,8 @@ class FetchPointCloudBase(FetchBase):
         self.gym.end_access_image_tensors(self.sim)
 
         if tensor_ptd and segmented_ptd:
-            pointcloud = self.filter_pointcloud(tensor_pointcloud, convert_robot_base=ptd_in_robot_base)
+            pointcloud = self.filter_pointcloud(tensor_pointcloud, convert_robot_base=ptd_in_robot_base,
+                                                cam_indices=ptd_cam_indices)
             cam_data['camera_pointcloud_seg'] = pointcloud
 
             if self.debug_viz and self.viewer is not None:
